@@ -95,6 +95,7 @@ Harness Profile 后运行 <code>--dump-config</code>，不要用它自动替换�
 | <code>mission_resume</code> | 从 <code>BLOCKED</code> 恢复同一 Attempt | 是 |
 | <code>mission_cancel</code> | 先停止子任务与外部 Provider，再终态取消 | 是 |
 | <code>mission_rework</code> | 从 <code>REWORK_REQUIRED</code> 创建新 Attempt | 是 |
+| <code>mission_decide</code> | 记录用户对待决设计问题的回答 | 是 |
 
 所有变更操作都必须带上 <code>mission_status</code> 返回的精确 <code>revision</code>。过期 revision 会被拒绝，不会自动合并或重试。
 
@@ -102,10 +103,24 @@ Harness Profile 后运行 <code>--dump-config</code>，不要用它自动替换�
 
 ~~~text
 mission_start
+    → 设计：planner 设计任务 → [等待用户决定] → 独立设计审查 → [用户确认设计收口]
     → planner → developer → tester → reviewer
     → evidence capture → quality gate
     → APPROVED / REWORK_REQUIRED / BLOCKED / CANCELLED
 ~~~
+
+### 设计决定
+
+新 Mission 使用协议版本 2（ADR 0096）。规划前，只读的 planner 设计任务会找出必须由用户决定的事项，例如超出原目标范围的改动，并以结构化问题提出：每题 2–6 个选项、一个推荐答案及理由。此时 Mission 进入 <code>BLOCKED</code>（<code>design_decision_required</code>）并释放写锁。模型会在对话中列出问题；用户按固定语法回复：
+
+~~~text
+D1=A D2=B
+全部接受
+~~~
+
+<code>全部接受</code>（或 <code>accept all</code>）表示采用当前每个问题的推荐答案。<code>mission_decide</code> 只接受当前回合里、在问题提出之后由用户本人发送的消息；模型代答、插件注入的消息、子会话，以及与用户原话不一致的参数都会被拒绝。每个回答都绑定消息 ID 与摘要、Mission 修订号和问题集摘要，只能使用一次。回答完毕后，独立的设计完备性审查可以补充遗漏的问题；若有过用户决定，还需用户确认设计收口（<code>A</code> 确认，<code>B</code> 重新审视）才进入规划。已决定的内容作为约束性契约交给后续所有角色，完整的问答及其出处作为 <code>design-closure</code> 证据参与质量门禁。
+
+等待期间若工作区发生变化，回答仍会记录，但 Mission 保持阻塞（<code>workspace_changed</code>），需要 <code>mission_resume</code> 确认后继续。问题数量受 <code>designBudgets</code> 配置限制（默认最多 3 轮、每轮 5 题、共 12 题）；超出预算时 Mission 只能取消，不会自动采纳推荐答案。协议版本 1 的旧 Mission 按原流程运行。
 
 ### 只读完整性检查
 
@@ -133,7 +148,7 @@ $DSH_HOME/control-plane/
 | 入口 | 作用 |
 | --- | --- |
 | <code>dsh-engineering-control-plane</code> | Cordis Service 与 Kernel 契约 |
-| <code>dsh-engineering-control-plane/tools</code> | 五个严格模型工具 |
+| <code>dsh-engineering-control-plane/tools</code> | 六个严格模型工具 |
 | <code>dsh-engineering-control-plane/projection</code> | 浏览器安全的版本化投影缓存，不拥有权威状态（原 <code>/client</code>） |
 | <code>dsh-engineering-control-plane/client</code> | Harness Web Mission 工具卡片（仅浏览器端，无权限） |
 | <code>dsh-engineering-control-plane/invariant</code> | 启动就绪与不变量诊断 |
@@ -154,7 +169,7 @@ $DSH_HOME/control-plane/
 - 当前发布包面向 Harness <code>0.1.2-alpha.1</code>（主目标），并声明兼容 <code>0.1.2-alpha.2</code> 至 <code>0.1.2-rc.1</code>、<code>0.1.3-alpha.1</code>、<code>0.1.3-alpha.2</code>、<code>0.1.5-alpha.1</code>、<code>0.1.5-alpha.2</code>、<code>0.1.5-rc.1</code>、<code>0.1.5-rc.2</code>、<code>0.1.5-rc.3</code>、<code>0.1.7-alpha.2</code>、<code>0.1.7-rc.1</code>、<code>0.1.7-rc.2</code> 与 <code>0.2.0-rc.1</code>；该显式已验证集合由 Security Assurance 仓的 [Harness Compatibility](https://github.com/bailong-Hakuryu/dsh-security-assurance/actions/workflows/harness-compat.yml) 双插件矩阵每日验证，Harness 仍处于开发预览阶段。
 - 默认验证配置面向 Node 项目的 <code>package.json</code> 脚本；其他构建系统需要在宿主 Profile 中替换完整的 repository/config 行。
 - <code>projection</code> 是投影缓存，不是浏览器端 Mission Store；传输和 UI 由宿主集成。
-- 在 Harness Web 中，五个 Mission 工具的调用显示为专用卡片：一行标题与摘要，配以状态、门禁和阻塞原因标签，展开后可查看分支、角色、保障结果和可执行操作。卡片只读取会话中已有的工具调用记录，不调用服务、不持有权限。
+- 在 Harness Web 中，六个 Mission 工具的调用显示为专用卡片：一行标题与摘要，配以状态、门禁和阻塞原因标签，展开后可查看分支、角色、保障结果、待决设计问题（选项、推荐答案与回复方式）和可执行操作。卡片只读取会话中已有的工具调用记录，不调用服务、不持有权限。
 - 该插件负责工程治理，不等同于漏洞扫描器；安全评估由可选的 Security Assurance 插件负责。
 
 ### 开发与验证
@@ -236,7 +251,15 @@ Users can describe an engineering goal in natural language, or explicitly run:
 
 Use “direct mode, do not create a Mission” when governance is intentionally not required. Nested Mission creation is rejected inside delegated Mission roles.
 
-The package exposes <code>mission_start</code>, <code>mission_status</code>, <code>mission_resume</code>, <code>mission_cancel</code>, and <code>mission_rework</code>. Every mutation requires the exact revision returned by <code>mission_status</code>; stale control intent is rejected.
+The package exposes <code>mission_start</code>, <code>mission_status</code>, <code>mission_resume</code>, <code>mission_cancel</code>, <code>mission_rework</code>, and <code>mission_decide</code>. Every mutation requires the exact revision returned by <code>mission_status</code>; stale control intent is rejected.
+
+## Design decisions
+
+New Missions use Protocol Version 2 (ADR 0096). Before planning, a read-only Planner design pass lists the choices the user must make, such as a change outside the stated objective. Each question has two to six options, a recommended answer, and a rationale. The Mission blocks with <code>design_decision_required</code> and releases its Write Lease. The model shows the questions in chat, and the user replies with the fixed grammar <code>D1=A D2=B</code>, or <code>accept all</code> / <code>全部接受</code> for every recommendation.
+
+<code>mission_decide</code> accepts only a message the user sent in the current turn after the questions were asked. It rejects model-only answers, plugin-injected messages, delegated sessions, and arguments that differ from what the user wrote. Each answer is bound to the message ID and digest, the Mission revision, and the digest of the questions shown, and can be used once. Afterwards an independent design-completeness review may add missing questions. If the user made any decision, the user must also confirm Design Closure (<code>A</code> confirms, <code>B</code> revisits) before planning starts. Later Roles receive the answers as a binding contract, and the full record with its provenance becomes <code>design-closure</code> Evidence required by the Quality Gate.
+
+If the workspace changes during the wait, the answers are recorded but the Mission stays blocked (<code>workspace_changed</code>) until <code>mission_resume</code> acknowledges the change. The <code>designBudgets</code> configuration bounds the questions: by default 3 rounds, 5 questions per round, and 12 in total. A Mission that exceeds a budget can only be cancelled; recommendations are never accepted automatically. Protocol Version 1 Missions keep their original flow.
 
 ## Read-only doctor
 
@@ -255,7 +278,7 @@ Breaking export migration: import the projection cache from `dsh-engineering-con
 - <code>dsh-engineering-control-plane</code>: Cordis Service and Kernel contracts
 - <code>dsh-engineering-control-plane/tools</code>: strict model tools
 - <code>dsh-engineering-control-plane/projection</code>: browser-safe projection cache (formerly <code>/client</code>)
-- <code>dsh-engineering-control-plane/client</code>: Harness Web Mission tool cards (browser-only, no authority). Calls to the five Mission tools render as one line of title and summary with status, gate, and blocked-reason chips, expandable into branch, roles, assurance outcomes, and available actions.
+- <code>dsh-engineering-control-plane/client</code>: Harness Web Mission tool cards (browser-only, no authority). Calls to the six Mission tools render as one line of title and summary with status, gate, and blocked-reason chips, expandable into branch, roles, assurance outcomes, open design questions with their options, recommendation, and reply syntax, and available actions.
 - <code>dsh-engineering-control-plane/invariant</code>: startup diagnostics
 - <code>dsh-engineering-control-plane/assurance-provider</code>: optional Security Assurance contract
 

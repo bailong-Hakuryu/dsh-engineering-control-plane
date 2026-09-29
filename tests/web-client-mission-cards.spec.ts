@@ -84,6 +84,7 @@ describe('Mission tool card view models', () => {
   it('covers every Mission model tool', () => {
     expect([...MISSION_TOOL_CARD_NAMES].sort()).toEqual([
       'mission_cancel',
+      'mission_decide',
       'mission_resume',
       'mission_rework',
       'mission_start',
@@ -170,6 +171,88 @@ describe('Mission tool card view models', () => {
     const foreign = missionToolCard('mission_status', settled('mission_status', {}, { roleRuns: 'x', legalNextActions: 7 }))
     expect(foreign.fields).toEqual([])
     expect(missionToolCard('mission_status', undefined).state).toBe('running')
+  })
+
+  it('lists open design questions with their options, recommendation, and reply syntax', () => {
+    const model = missionToolCard('mission_status', settled('mission_status', { missionId: MISSION_ID }, status({
+      attempt: 1,
+      blocked: { code: 'design_decision_required', resumeStatus: 'ANALYZING', blockedAt: '2026-09-29T00:00:00Z' },
+      assuranceResults: [],
+      roleRuns: [{ runId: 'r1', attempt: 1, role: 'planner', assignment: 'design', state: 'completed', evidenceRecordIds: [] }],
+      legalNextActions: ['mission_status', 'mission_decide', 'mission_cancel'],
+      design: {
+        closed: false,
+        frontier: [{
+          decisionId: 'D1',
+          kind: 'user_decision',
+          category: 'scope',
+          question: 'Remove the postinstall script?',
+          options: [{ optionId: 'A', label: 'Remove it' }, { optionId: 'B', label: 'Keep it', consequence: 'Installs fail.' }],
+          recommendedOptionId: 'A',
+          recommendationRationale: 'It runs a deleted file.',
+        }],
+        replySyntax: 'Reply in chat with D1=A',
+        resolved: [{ decisionId: 'D2', question: 'Reject port 0?', optionId: 'B', label: 'Accept 0', acceptedRecommendation: false }],
+        resolvedTruncated: false,
+      },
+    })))
+
+    expect(chipTexts(model)).toEqual(['已阻塞:warning', '等待设计决定:warning'])
+    expect(fieldTexts(model)).toEqual([
+      ['Mission', MISSION_ID],
+      ['修订', '7'],
+      ['分支', 'mission/readme @ 01234567'],
+      ['角色', '规划 · 设计 · 已完成'],
+      ['D1', 'Remove the postinstall script? · A. Remove it · B. Keep it · 推荐 A'],
+      ['回复方式', '在对话中回复 D1=A，或回复“全部接受”采用全部推荐答案'],
+      ['已决定', 'D2=B'],
+      ['可执行操作', '查看状态 · 回答设计问题 · 取消'],
+    ])
+  })
+
+  it('localizes the Design Closure question and every design block reason', () => {
+    const closure = missionToolCard('mission_status', settled('mission_status', { missionId: MISSION_ID }, status({
+      blocked: { code: 'design_decision_required', resumeStatus: 'ANALYZING', blockedAt: 'x' },
+      roleRuns: [],
+      assuranceResults: [],
+      legalNextActions: ['mission_status', 'mission_decide', 'mission_cancel'],
+      design: {
+        closed: false,
+        frontier: [{
+          decisionId: 'D3',
+          kind: 'design_closure',
+          category: 'governance',
+          question: 'Confirm D1, D2 as the binding design of this Mission and continue to planning?',
+          options: [{ optionId: 'A', label: 'Confirm' }, { optionId: 'B', label: 'Revisit' }],
+          recommendedOptionId: 'A',
+          recommendationRationale: 'Complete.',
+        }],
+        resolved: [],
+        resolvedTruncated: false,
+      },
+    })))
+    expect(fieldTexts(closure)).toContainEqual(['D3', '确认设计收口 · A. 确认设计并进入规划 · B. 重新审视：再做一轮设计 · 推荐 A'])
+
+    for (const [code, chip] of [
+      ['design_budget_exhausted', '设计预算已用尽:danger'],
+      ['workspace_changed', '工作区已变化:warning'],
+    ]) {
+      const model = missionToolCard('mission_status', settled('mission_status', { missionId: MISSION_ID }, status({
+        blocked: { code, resumeStatus: 'ANALYZING', blockedAt: 'x' },
+      })))
+      expect(chipTexts(model)).toContain(chip)
+    }
+  })
+
+  it('shows the answers a mission_decide call recorded', () => {
+    const args = { missionId: MISSION_ID, expectedRevision: 7, resolutions: [{ decisionId: 'D1', optionId: 'A' }, { decisionId: 'D2', optionId: 'B' }] }
+    expect(summaryText(missionToolCard('mission_decide', running('mission_decide', args)))).toBe('D1=A D2=B')
+    const decided = missionToolCard('mission_decide', settled('mission_decide', args, {
+      missionId: MISSION_ID, revision: 8, status: 'ANALYZING', attempt: 1, acceptedAt: 'x',
+    }))
+    expect(text(decided.title)).toBe('记录设计决定')
+    expect(summaryText(decided)).toBe('D1=A D2=B · mission-4f3a9c21 · 修订 8')
+    expect(chipTexts(decided)).toEqual(['分析中:info'])
   })
 
   it('ships identical Chinese and English dictionaries', () => {

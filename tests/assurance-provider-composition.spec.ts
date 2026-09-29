@@ -673,7 +673,12 @@ describe('Assurance Provider startup registration and selection', () => {
       expect(snapshot).toMatchObject({
         status: 'IMPLEMENTING',
       })
-      expect(snapshot.roleRuns.map(run => run.role)).toEqual(['planner', 'developer'])
+      expect(snapshot.roleRuns.map(run => [run.role, run.assignment])).toEqual([
+        ['planner', 'design'],
+        ['reviewer', 'design-completeness'],
+        ['planner', undefined],
+        ['developer', undefined],
+      ])
       expect(snapshot.assuranceSubjects).toHaveLength(1)
 
       const invocation = observed
@@ -948,7 +953,12 @@ describe('Assurance Provider startup registration and selection', () => {
         begunAt: expect.any(String),
       })])
       expect(snapshot.status).toBe('BLOCKED')
-      expect(snapshot.roleRuns.map(run => run.role)).toEqual(['planner', 'developer'])
+      expect(snapshot.roleRuns.map(run => [run.role, run.assignment])).toEqual([
+        ['planner', 'design'],
+        ['reviewer', 'design-completeness'],
+        ['planner', undefined],
+        ['developer', undefined],
+      ])
 
       await secondContext.engineeringControlPlane.resume(agent, {
         missionId: snapshot.missionId,

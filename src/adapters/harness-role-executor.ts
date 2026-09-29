@@ -61,7 +61,12 @@ export class HarnessRoleExecutor implements RoleExecutor {
     const before = await this.options.repository.observe(request.repository.canonicalRoot, request.signal)
     const policy = this.options.policies[request.role]
     const run = await this.options.subagents.start(this.options.provider, {
-      label: `${request.role} · ${request.missionId} · attempt ${request.attempt}`,
+      label: [
+        request.role,
+        ...request.assignment === undefined ? [] : [request.assignment],
+        request.missionId,
+        `attempt ${request.attempt}`,
+      ].join(' · '),
       prompt: [{ type: 'text', text: request.prompt }],
       parent: this.options.parent,
       signal: request.signal,

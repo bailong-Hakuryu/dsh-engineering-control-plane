@@ -14,6 +14,7 @@ export const MISSION_TOOL_CARD_NAMES = Object.freeze([
   'mission_resume',
   'mission_rework',
   'mission_cancel',
+  'mission_decide',
 ] as const)
 
 type MissionToolName = (typeof MISSION_TOOL_CARD_NAMES)[number]
@@ -165,12 +166,19 @@ const BLOCKED = {
   command_timeout: ['blocked.command_timeout', 'warning'],
   evidence_incomplete: ['blocked.evidence_incomplete', 'warning'],
   policy_violation: ['blocked.policy_violation', 'danger'],
+  design_decision_required: ['blocked.design_decision_required', 'warning'],
+  design_budget_exhausted: ['blocked.design_budget_exhausted', 'danger'],
+  workspace_changed: ['blocked.workspace_changed', 'warning'],
 } as const
 const ROLE = {
   planner: ['role.planner', 'neutral'],
   developer: ['role.developer', 'neutral'],
   tester: ['role.tester', 'neutral'],
   reviewer: ['role.reviewer', 'neutral'],
+} as const
+const ASSIGNMENT = {
+  design: ['assignment.design', 'neutral'],
+  'design-completeness': ['assignment.design-completeness', 'neutral'],
 } as const
 const RUN = {
   starting: ['run.starting', 'info'],
@@ -189,6 +197,7 @@ const ACTION = {
   mission_resume: ['action.mission_resume', 'neutral'],
   mission_cancel: ['action.mission_cancel', 'neutral'],
   mission_rework: ['action.mission_rework', 'neutral'],
+  mission_decide: ['action.mission_decide', 'neutral'],
 } as const
 
 type Table = Parameters<typeof lookup>[1]
@@ -237,8 +246,11 @@ function status({ state, args, output }: ToolCallFacts): Body {
   const id = text(output['missionId'])
   const revision = count(output['revision'])
   const roles = list(output['roleRuns']).map(record).flatMap((run) => {
-    const parts = [...label(run['role'], ROLE), ...label(run['state'], RUN)]
-    return parts.length === 2 ? [{ join: parts }] : []
+    const role = label(run['role'], ROLE)
+    const state = label(run['state'], RUN)
+    return role.length === 0 || state.length === 0
+      ? []
+      : [{ join: [...role, ...label(run['assignment'], ASSIGNMENT), ...state] }]
   })
   const assurance = list(output['assuranceResults']).map(record).flatMap((result) => {
     const requirement = text(result['requirementId'])
@@ -274,8 +286,70 @@ function status({ state, args, output }: ToolCallFacts): Body {
           }],
       ...roles.length === 0 ? [] : [{ label: msg('field.roles'), value: { join: roles, separator: ' / ' } }],
       ...assurance.length === 0 ? [] : [{ label: msg('field.assurance'), value: { join: assurance, separator: ' / ' } }],
+      ...designFields(record(output['design'])),
       ...actions.length === 0 ? [] : [{ label: msg('field.actions'), value: { join: actions } }],
     ],
+  }
+}
+
+/** One option as `A. label`; Design Closure options use the localized wording. */
+function optionLabel(option: Json, closure: boolean): CardLabel[] {
+  const id = text(option['optionId'])
+  if (id === undefined) return []
+  const closureKey = id === 'A' ? 'design.closure.confirm' : id === 'B' ? 'design.closure.revisit' : undefined
+  const name = closure && closureKey !== undefined ? msg(closureKey) : literal(text(option['label']) ?? '')
+  return [{ join: [literal(`${id}.`), name], separator: ' ' }]
+}
+
+/** Every open question with its options and recommendation, how to reply, and what is decided. */
+function designFields(design: Json): CardField[] {
+  const frontier = list(design['frontier']).map(record).flatMap((decision) => {
+    const id = text(decision['decisionId'])
+    const question = text(decision['question'])
+    if (id === undefined || question === undefined) return []
+    const closure = decision['kind'] === 'design_closure'
+    const recommended = text(decision['recommendedOptionId'])
+    return [{
+      id,
+      recommended,
+      field: {
+        label: literal(id),
+        value: {
+          join: [
+            closure ? msg('design.closure') : literal(question),
+            ...list(decision['options']).map(record).flatMap(option => optionLabel(option, closure)),
+            ...recommended === undefined ? [] : [msg('design.recommended', { option: recommended })],
+          ],
+        },
+      },
+    }]
+  })
+  const example = frontier.flatMap(item => item.recommended === undefined ? [] : [`${item.id}=${item.recommended}`])
+  const resolved = list(design['resolved']).map(record).flatMap((resolution) => {
+    const id = text(resolution['decisionId'])
+    const option = text(resolution['optionId'])
+    return id === undefined || option === undefined ? [] : [literal(`${id}=${option}`)]
+  })
+  return [
+    ...frontier.map(item => item.field),
+    ...example.length === 0 ? [] : [{ label: msg('field.reply'), value: msg('design.reply', { example: example.join(' ') }) }],
+    ...resolved.length === 0 ? [] : [{ label: msg('field.decided'), value: { join: resolved, separator: ' ' } }],
+  ]
+}
+
+function decide({ state, args, output }: ToolCallFacts): Body {
+  const answers = list(args['resolutions']).map(record).flatMap((resolution) => {
+    const id = text(resolution['decisionId'])
+    const option = text(resolution['optionId'])
+    return id === undefined || option === undefined ? [] : [`${id}=${option}`]
+  })
+  return {
+    summary: [
+      ...answers.length === 0 ? [] : [literal(answers.join(' '))],
+      ...state === 'ok' ? missionAndRevision(output) : [],
+    ],
+    chips: state === 'ok' ? chip(output['status'], STATUS) : [],
+    fields: [],
   }
 }
 
@@ -293,6 +367,7 @@ const CARDS: Readonly<Record<MissionToolName, readonly [MissionCardMessageKey, (
   mission_resume: ['title.resume', receipt],
   mission_rework: ['title.rework', receipt],
   mission_cancel: ['title.cancel', receipt],
+  mission_decide: ['title.decide', decide],
 }
 
 /** Build the card model for one Mission tool call block. */

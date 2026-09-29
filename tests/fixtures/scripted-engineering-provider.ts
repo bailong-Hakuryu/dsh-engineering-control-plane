@@ -1,5 +1,5 @@
 import type { SubagentProvider, SubagentRuntime } from '@deepseek-ai/dsh-subagent'
-import type { RoleName } from '../../src/kernel/types.js'
+import type { RoleAssignment, RoleName } from '../../src/kernel/types.js'
 
 const outputs: Readonly<Record<RoleName, unknown>> = {
   planner: {
@@ -31,6 +31,25 @@ const outputs: Readonly<Record<RoleName, unknown>> = {
   },
 }
 
+/** A v2 Mission closes a fixture design without asking the user anything. */
+const designOutputs: Readonly<Record<RoleAssignment, unknown>> = {
+  design: {
+    schemaVersion: 1,
+    outcome: 'design_ready',
+    summary: 'The fixture objective leaves no user choice open.',
+    decisions: [],
+    plannerChoices: [],
+    observations: [],
+  },
+  'design-completeness': {
+    schemaVersion: 1,
+    outcome: 'complete',
+    summary: 'The fixture design is complete.',
+    decisions: [],
+    findings: [],
+  },
+}
+
 /** Register the deterministic release-test Provider required by ADR 0067. */
 export function registerScriptedEngineeringProvider(
   subagents: Pick<SubagentRuntime, 'registerProvider'>,
@@ -47,16 +66,17 @@ export function registerScriptedEngineeringProvider(
     },
     inheritsParentContext: false,
     async start(request) {
-      const role = request.label?.split(' · ')[0]
+      const [role, assignment] = request.label?.split(' · ') ?? []
       if (role !== 'planner' && role !== 'developer' && role !== 'tester' && role !== 'reviewer') {
         throw new Error('Scripted engineering Provider received an unknown Role label')
       }
+      const designWork = assignment === 'design' || assignment === 'design-completeness'
       return {
         id: `scripted-engineering-${++sequence}` as never,
         localAgent: undefined,
         result: Promise.resolve({
           output: [],
-          structured: outputs[role],
+          structured: designWork ? designOutputs[assignment] : outputs[role],
           stopReason: 'completed',
         }),
         dispose: () => Promise.resolve(),

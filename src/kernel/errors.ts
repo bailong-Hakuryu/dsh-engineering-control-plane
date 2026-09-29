@@ -10,6 +10,8 @@ export type MissionErrorCode =
   | 'write_lease_denied'
   | 'revision_conflict'
   | 'illegal_transition'
+  | 'invalid_design_round'
+  | 'decision_authority_denied'
 
 /** Structured rejection carrying facts callers need for a legal next action. */
 export class MissionError extends Error {

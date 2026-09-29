@@ -39,6 +39,22 @@ export interface EffectivePolicy {
     readonly gitCommandTimeoutMs: number
     readonly terminationGraceMs: number
   }
+  /** Frozen Design Protocol; its presence makes a new Mission Protocol Version 2 (ADR 0026). */
+  readonly design?: EffectiveDesignPolicy
+}
+
+/** Frozen Design Budgets (ADR 0013); exhaustion blocks and never accepts a recommendation. */
+export interface EffectiveDesignBudgets {
+  /** Frontier Rounds that may open Planner or reviewer User Decisions. */
+  readonly maxRounds: number
+  readonly maxQuestionsPerRound: number
+  /** User Decisions across the whole Mission, excluding Kernel Design Closure decisions. */
+  readonly maxQuestions: number
+}
+
+export interface EffectiveDesignPolicy {
+  readonly schemaVersion: 1
+  readonly budgets: EffectiveDesignBudgets
 }
 
 /** Redacted role execution policy frozen without provider credentials. */
@@ -81,7 +97,7 @@ export interface EffectiveArtifactBudgets {
 }
 
 /** Actions a host principal may perform for one repository. */
-export type MissionAction = 'start' | 'read' | 'resume' | 'cancel' | 'rework' | 'orchestrate' | 'recover'
+export type MissionAction = 'start' | 'read' | 'resume' | 'cancel' | 'rework' | 'orchestrate' | 'recover' | 'decide'
 
 /** Host-process proof required to mutate Mission state under one lease epoch. */
 export interface WriteLeaseProof {
@@ -142,7 +158,120 @@ export interface BlockedReason {
     | 'command_timeout'
     | 'evidence_incomplete'
     | 'policy_violation'
+    /** A Design Frontier awaits the user; only `decide` continues (ADR 0017). */
+    | 'design_decision_required'
+    /** A frozen Design Budget was exceeded; the Mission can only be cancelled (ADR 0013). */
+    | 'design_budget_exhausted'
+    /** The workspace changed during a decision wait; continuing needs an explicit Resume (ADR 0018). */
+    | 'workspace_changed'
   readonly detail?: string
+}
+
+/** Governance protocol accepted at Start; a snapshot without one is v1 (ADR 0026). */
+export type MissionProtocolVersion = 1 | 2
+
+/** Bounded kinds of choice that stay with the user rather than the Planner. */
+export type DesignDecisionCategory =
+  | 'scope'
+  | 'behavior'
+  | 'interface'
+  | 'compatibility'
+  | 'security'
+  | 'governance'
+
+export interface DesignDecisionOption {
+  /** One uppercase letter from A to F, used by the Decision Message grammar. */
+  readonly optionId: string
+  readonly label: string
+  readonly consequence?: string
+}
+
+/** One question as proposed by a Role; the Kernel assigns its identity. */
+export interface DesignDecisionDraft {
+  /** Stable topic key; one topic is asked at most once per Mission. */
+  readonly subjectKey: string
+  readonly category: DesignDecisionCategory
+  readonly question: string
+  readonly options: readonly DesignDecisionOption[]
+  readonly recommendedOptionId: string
+  readonly recommendationRationale: string
+}
+
+/** Immutable asked question; resolving it never rewrites what was asked or recommended. */
+export interface DesignDecisionRecord extends DesignDecisionDraft {
+  /** `D<n>`, sequential across the Mission. */
+  readonly decisionId: string
+  readonly kind: 'user_decision' | 'design_closure'
+  readonly round: number
+  readonly attempt: number
+  readonly askedAt: string
+  /** The independent design-completeness review a Design Closure decision confirms. */
+  readonly reviewEvidenceRecordId?: string
+}
+
+/** A reversible implementation detail the Planner decided without the user. */
+export interface PlannerChoiceDraft {
+  readonly subjectKey: string
+  readonly choice: string
+  readonly rationale: string
+}
+
+export interface PlannerChoiceRecord extends PlannerChoiceDraft {
+  readonly round: number
+  readonly attempt: number
+}
+
+/** Host-derived proof that the user, not a model, chose a resolution (ADR 0022). */
+export interface DecisionAuthority {
+  readonly principalId: string
+  readonly sessionId: string
+  readonly turn: number
+  readonly messageId: string
+  readonly messageDigest: string
+  readonly grammar: 'mapping' | 'accept_all'
+  readonly missionRevision: number
+  readonly frontierDigest: string
+}
+
+export interface DesignDecisionResolution {
+  readonly decisionId: string
+  readonly optionId: string
+  readonly acceptedRecommendation: boolean
+  readonly resolvedAt: string
+  readonly authority: DecisionAuthority
+}
+
+export type DesignRoundSource = 'planner' | 'design-reviewer' | 'closure'
+
+/** One Frontier Round; a round with questions carries the digest of the Frontier it opened. */
+export interface DesignRoundRecord {
+  readonly round: number
+  readonly attempt: number
+  readonly source: DesignRoundSource
+  readonly phase: 'ANALYZING' | 'PLANNING'
+  readonly decisionIds: readonly string[]
+  readonly frontierDigest?: string
+  readonly evidenceRecordId?: string
+  readonly openedAt: string
+}
+
+/** Design Closure covering every round up to `throughRound` (ADR 0027). */
+export interface DesignClosureRecord {
+  readonly attempt: number
+  readonly throughRound: number
+  readonly reviewEvidenceRecordId: string
+  readonly closureDecisionId?: string
+  readonly closedAt: string
+}
+
+/** Mission-owned, append-only Design Ledger of a v2 Mission (ADR 0013). */
+export interface DesignLedger {
+  readonly schemaVersion: 1
+  readonly rounds: readonly DesignRoundRecord[]
+  readonly decisions: readonly DesignDecisionRecord[]
+  readonly plannerChoices: readonly PlannerChoiceRecord[]
+  readonly resolutions: readonly DesignDecisionResolution[]
+  readonly closures: readonly DesignClosureRecord[]
 }
 
 /** Immutable Mission input provenance. */
@@ -385,6 +514,9 @@ export interface EvidenceRecord {
 /** Fixed v0.1 engineering roles; each run is one-shot within one Attempt. */
 export type RoleName = 'planner' | 'developer' | 'tester' | 'reviewer'
 
+/** Design Protocol work a Role may perform before planning (ADR 0013, ADR 0027). */
+export type RoleAssignment = 'design' | 'design-completeness'
+
 /** Trace-only identity returned by a Harness subagent provider. */
 export interface RoleRunTrace {
   readonly provider: string
@@ -398,6 +530,8 @@ export interface RoleRunRecord {
   readonly missionId: string
   readonly attempt: number
   readonly role: RoleName
+  /** Design Protocol assignment; absent for the Role's ordinary phase work. */
+  readonly assignment?: RoleAssignment
   readonly state: 'starting' | 'running' | 'completed' | 'failed' | 'aborted'
   readonly createdAt: string
   readonly publishedAt?: string
@@ -448,6 +582,32 @@ export type MissionCommand =
     }
   }
   | {
+    readonly kind: 'record_design_round'
+    readonly missionId: MissionId
+    readonly expectedRevision: number
+    readonly source: 'planner' | 'design-reviewer'
+    readonly evidenceRecordId: string
+    readonly decisions: readonly DesignDecisionDraft[]
+    readonly plannerChoices: readonly PlannerChoiceDraft[]
+    /** Observed now, so a later decision can prove the workspace did not change (ADR 0018). */
+    readonly workspaceFingerprint?: string
+  }
+  | {
+    readonly kind: 'close_design'
+    readonly missionId: MissionId
+    readonly expectedRevision: number
+    readonly reviewEvidenceRecordId: string
+    readonly workspaceFingerprint?: string
+  }
+  | {
+    readonly kind: 'decide'
+    readonly missionId: MissionId
+    readonly expectedRevision: number
+    readonly resolutions: readonly { readonly decisionId: string; readonly optionId: string }[]
+    readonly authority: DecisionAuthority
+    readonly observedWorkspaceFingerprint?: string
+  }
+  | {
     readonly kind: 'decide_gate'
     readonly missionId: MissionId
     readonly expectedRevision: number
@@ -471,6 +631,7 @@ export type MissionCommand =
     readonly expectedRevision: number
     readonly runId: string
     readonly role: RoleName
+    readonly assignment?: RoleAssignment
   }
   | {
     readonly kind: 'publish_role_run'
@@ -566,6 +727,10 @@ export interface MissionSnapshot {
   readonly constraints: readonly string[]
   readonly effectivePolicy: EffectivePolicy
   readonly effectivePolicyDigest: string
+  /** Absent on Missions accepted before Protocol Versions existed, which are v1. */
+  readonly protocolVersion?: MissionProtocolVersion
+  /** Present exactly on v2 Missions. */
+  readonly designLedger?: DesignLedger
   readonly assuranceProviderSelections?: readonly AttemptAssuranceProviderSelectionV1[]
   readonly assuranceSubjects?: readonly AttemptAssuranceSubjectV1[]
   readonly assuranceProviderInvocations?: readonly AssuranceProviderInvocationRecordV1[]

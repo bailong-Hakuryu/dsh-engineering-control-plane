@@ -128,8 +128,9 @@ describe('source plugin Loader contracts', () => {
       missionId: started.missionId,
       status: 'BLOCKED',
       attempt: 1,
-      blocked: { reason: { code: 'provider_failure' }, resumeStatus: 'PLANNING' },
-      roleRuns: [{ role: 'planner', state: 'failed' }],
+      // v2 Missions start with the Planner design pass in ANALYZING (ADR 0013).
+      blocked: { reason: { code: 'provider_failure' }, resumeStatus: 'ANALYZING' },
+      roleRuns: [{ role: 'planner', assignment: 'design', state: 'failed' }],
       evidence: { records: [{ kind: 'context' }] },
     })
     await expect(stat(join(home, 'control-plane', 'control-plane.sqlite'))).resolves.toBeDefined()

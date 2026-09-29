@@ -9,25 +9,39 @@ import { MissionError } from '../kernel/errors.js'
 import { evaluateGate } from '../kernel/gate.js'
 import { isMissionPhase } from '../kernel/state-machine.js'
 import {
+  DESIGN_CLOSURE_REVISIT,
+  designClosed,
+  nextDesignStep,
+  protocolVersionOf,
+} from '../kernel/design-ledger.js'
+import {
   activeAssuranceProviderInvocations,
   latestAssuranceResults,
 } from '../kernel/assurance-retry.js'
 import type {
   AssuranceProviderEligibilityV1,
   ControlPlaneKernel,
+  DesignDecisionDraft,
   GateInput,
   MissionAuthority,
   MissionId,
   MissionPhase,
   MissionSnapshot,
+  PlannerChoiceDraft,
   RequiredEvidenceState,
+  RoleAssignment,
   RoleName,
   RoleRunTrace,
   VerificationEvidenceState,
 } from '../kernel/types.js'
 import {
-  ROLE_OUTPUT_SCHEMAS,
+  ROLE_CONTRACT_SCHEMAS,
+  validateContractOutput,
   validateRoleOutput,
+  type ContractOutput,
+  type DesignReviewOutput,
+  type PlannerDesignOutput,
+  type RoleContract,
   type RoleOutput,
 } from './role-contracts.js'
 
@@ -43,6 +57,8 @@ export interface RoleExecutionRequest {
   readonly missionId: MissionId
   readonly attempt: number
   readonly role: RoleName
+  /** Design Protocol work, when the Role is not doing its ordinary phase work. */
+  readonly assignment?: RoleAssignment
   readonly repository: MissionSnapshot['repository']
   readonly prompt: string
   readonly persona: string
@@ -128,7 +144,8 @@ interface RunningMission {
 
 interface RoleStepResult {
   readonly snapshot: MissionSnapshot
-  readonly output?: RoleOutput
+  readonly output?: ContractOutput
+  readonly record?: EvidenceRecord
   readonly paused: boolean
 }
 
@@ -184,6 +201,36 @@ const ROLE_PHASE_CONTEXT = {
   readonly deferredSystemEvidence: readonly string[]
 }>>
 
+const DESIGN_PERSONAS: Readonly<Record<RoleAssignment, string>> = {
+  design: 'You are the Planner in the design pass. Surface every choice the user must make before planning. You cannot answer those choices yourself and you do not plan steps yet.',
+  'design-completeness': 'You are an independent design reviewer. You did not write this design. Challenge it for user choices that are still undecided. You cannot approve the Mission or answer any decision.',
+}
+
+const DESIGN_DECISION_FORMAT = 'Each User Decision has a lowercase subjectKey, a category, a question, 2-6 options with optionId A-F, one recommendedOptionId, and a recommendationRationale.'
+
+const DESIGN_EXECUTION_CONTRACTS: Readonly<Record<RoleAssignment, readonly string[]>> = {
+  design: [
+    'Design pass only: inspect the repository read-only. Do not plan steps and do not modify files.',
+    'Ask a User Decision for every open scope, behavior, interface, compatibility, security, or governance choice that a reasonable user could answer differently and that changes the result, including any change outside the stated objective or constraints.',
+    DESIGN_DECISION_FORMAT,
+    'Ask every question that is ready now in this one round. Never repeat a question already in designLedger; answered decisions are binding.',
+    'Record reversible implementation details as plannerChoices and repository facts as observations. Never ask the user about a fact you can observe.',
+    'Return design_ready with an empty decisions array when nothing is open. When designLedger.revisitRequested is true, the user declined Design Closure: re-examine the design and ask the follow-up decisions that remain open.',
+  ],
+  'design-completeness': [
+    'Independent design-completeness challenge: using the objective, constraints, repository, designLedger, and the Planner design Evidence, find any consequential user choice that is still undecided.',
+    `Return needs_decision with only the missing User Decisions, or complete with an empty decisions array. ${DESIGN_DECISION_FORMAT}`,
+    'Never re-ask a topic already in designLedger. Do not plan, modify files, or answer decisions.',
+    'Planning, implementation, verification, and the Quality Gate happen later. Never report their current absence.',
+  ],
+}
+
+const DESIGN_BINDING_CONTRACT = 'designContract lists the binding user answers for this Mission. Never contradict them; if the work needs a different answer, stop and ask instead of deviating.'
+const PLANNER_DECISION_CONTRACT = 'If planning reveals a consequential scope, behavior, interface, compatibility, security, or governance choice that designContract does not answer, return needs_decision with structured decisions instead of choosing for the user.'
+
+const DESIGN_DEFERRED_EVIDENCE = ['plan', 'implementation', 'verification', 'test-report', 'assurance-assessment', 'assurance-result', 'review-report', 'quality-gate', 'final-report', 'terminal-mission-state']
+const MAX_DESIGN_STEPS = 6
+
 const VERIFICATION_CATEGORIES = ['functional', 'negative', 'regression', 'security'] as const
 const CANCELLATION_QUIESCENCE = Symbol('dsh-control-plane-cancellation-quiescence')
 
@@ -228,15 +275,84 @@ function normalizeVerificationOutcomes(value: readonly VerificationEvidenceState
   })
 }
 
-function reportKind(role: RoleName, output: RoleOutput): string {
+function reportKind(contract: RoleContract, role: RoleName, output: ContractOutput): string {
+  if (contract === 'design-review') return 'design-review'
+  if (contract === 'planner-design' || output.outcome === 'needs_decision') return 'design-round'
   if (role === 'planner') return output.outcome === 'planned' ? 'plan' : 'planner-report'
   if (role === 'developer') return 'developer-report'
   if (role === 'tester') return 'test-report'
   return 'review-report'
 }
 
-function needsInput(output: RoleOutput): output is RoleOutput & { readonly outcome: 'needs_input'; readonly question: string } {
+function needsInput(output: ContractOutput): output is RoleOutput & { readonly outcome: 'needs_input'; readonly question: string } {
   return output.outcome === 'needs_input'
+}
+
+/** Pick the output contract for a Role from its Design Protocol assignment and Protocol Version. */
+function roleContract(snapshot: MissionSnapshot, role: RoleName, assignment?: RoleAssignment): RoleContract {
+  if (assignment === 'design') return 'planner-design'
+  if (assignment === 'design-completeness') return 'design-review'
+  return role === 'planner' && protocolVersionOf(snapshot) === 2 ? 'planner-v2' : role
+}
+
+/** The Ledger a design Role reads: every question, its recommendation, and the user's answer if any. */
+function designLedgerView(snapshot: MissionSnapshot) {
+  const ledger = snapshot.designLedger
+  if (ledger === undefined) return undefined
+  const answers = new Map(ledger.resolutions.map(resolution => [resolution.decisionId, resolution.optionId]))
+  const last = ledger.rounds.at(-1)
+  return {
+    schemaVersion: 1,
+    revisitRequested: last?.source === 'closure' && answers.get(last.decisionIds[0] ?? '') === DESIGN_CLOSURE_REVISIT,
+    decisions: ledger.decisions.map(decision => ({
+      decisionId: decision.decisionId,
+      kind: decision.kind,
+      subjectKey: decision.subjectKey,
+      category: decision.category,
+      question: decision.question,
+      options: decision.options,
+      recommendedOptionId: decision.recommendedOptionId,
+      recommendationRationale: decision.recommendationRationale,
+      ...answers.has(decision.decisionId) ? { answerOptionId: answers.get(decision.decisionId) } : {},
+    })),
+    plannerChoices: ledger.plannerChoices.map(choice => ({
+      subjectKey: choice.subjectKey,
+      choice: choice.choice,
+      rationale: choice.rationale,
+    })),
+    rounds: ledger.rounds.map(round => ({
+      round: round.round,
+      attempt: round.attempt,
+      source: round.source,
+      phase: round.phase,
+      decisionIds: round.decisionIds,
+    })),
+  }
+}
+
+/** Answered User Decisions that bind every later v2 Role (ADR 0013). */
+function designContract(snapshot: MissionSnapshot) {
+  const ledger = snapshot.designLedger
+  if (protocolVersionOf(snapshot) !== 2 || ledger === undefined) return undefined
+  const answers = new Map(ledger.resolutions.map(resolution => [resolution.decisionId, resolution.optionId]))
+  return {
+    resolvedDecisions: ledger.decisions.flatMap((decision) => {
+      const optionId = answers.get(decision.decisionId)
+      const option = decision.options.find(item => item.optionId === optionId)
+      if (decision.kind !== 'user_decision' || option === undefined) return []
+      return [{
+        decisionId: decision.decisionId,
+        subjectKey: decision.subjectKey,
+        question: decision.question,
+        answer: { optionId: option.optionId, label: option.label },
+      }]
+    }),
+    plannerChoices: ledger.plannerChoices.map(choice => ({
+      subjectKey: choice.subjectKey,
+      choice: choice.choice,
+      rationale: choice.rationale,
+    })),
+  }
 }
 
 function hasSelectedAssuranceProviders(snapshot: MissionSnapshot): boolean {
@@ -412,16 +528,39 @@ export class MissionRunner {
 
     if (snapshot.status === 'ANALYZING') {
       snapshot = await this.ensureAttemptContext(snapshot, authority, host.evidenceStore)
+      if (protocolVersionOf(snapshot) === 2) {
+        const design = await this.runDesignProtocol(snapshot, authority, host, signal)
+        snapshot = design.snapshot
+        if (design.paused) return
+      }
       snapshot = await this.advance(snapshot, authority, 'PLANNING')
     }
 
     if (snapshot.status === 'PLANNING') {
       // Rework enters the next attempt at PLANNING; the Gate still requires that attempt's context.
       snapshot = await this.ensureAttemptContext(snapshot, authority, host.evidenceStore)
+      if (protocolVersionOf(snapshot) === 2) {
+        const design = await this.runDesignProtocol(snapshot, authority, host, signal)
+        snapshot = design.snapshot
+        if (design.paused) return
+      }
       if (latestRecord(snapshot, 'plan') === undefined) {
         const planner = await this.executeRole(snapshot, authority, host, 'planner', signal)
         snapshot = planner.snapshot
         if (planner.paused) return
+        const output = planner.output
+        if (output?.outcome === 'needs_decision' && planner.record !== undefined) {
+          // Not yet implementing, so a late question opens a new round in this Attempt (ADR 0019).
+          await this.recordDesignRound(
+            snapshot,
+            authority,
+            'planner',
+            planner.record,
+            output.decisions,
+            'plannerChoices' in output ? output.plannerChoices : [],
+          )
+          return
+        }
       }
       snapshot = await this.advance(snapshot, authority, 'IMPLEMENTING')
     }
@@ -573,14 +712,17 @@ export class MissionRunner {
     host: MissionExecutionHost,
     role: RoleName,
     signal: AbortSignal,
+    assignment?: RoleAssignment,
   ): Promise<RoleStepResult> {
     const runId = this.nextRoleRunId()
+    const contract = roleContract(initial, role, assignment)
     const prepared = await this.options.kernel.dispatch({
       kind: 'prepare_role_run',
       missionId: initial.missionId,
       expectedRevision: initial.revision,
       runId,
       role,
+      ...assignment === undefined ? {} : { assignment },
     }, authority)
     let snapshot = await this.options.kernel.snapshot(prepared.missionId, authority)
     let handle: RoleExecutionHandle | undefined
@@ -589,11 +731,12 @@ export class MissionRunner {
         missionId: snapshot.missionId,
         attempt: snapshot.attempt,
         role,
+        ...assignment === undefined ? {} : { assignment },
         repository: snapshot.repository,
-        prompt: await this.rolePrompt(snapshot, role, host.evidenceStore),
-        persona: ROLE_PERSONAS[role],
+        prompt: await this.rolePrompt(snapshot, role, host.evidenceStore, assignment),
+        persona: assignment === undefined ? ROLE_PERSONAS[role] : DESIGN_PERSONAS[assignment],
         toolAccess: role === 'developer' ? 'workspace_write' : 'read_only',
-        outputSchema: ROLE_OUTPUT_SCHEMAS[role],
+        outputSchema: ROLE_CONTRACT_SCHEMAS[contract],
         signal,
       })
       const published = await this.options.kernel.dispatch({
@@ -617,9 +760,9 @@ export class MissionRunner {
         return { snapshot, paused: true }
       }
 
-      let output: RoleOutput
+      let output: ContractOutput
       try {
-        output = validateRoleOutput(role, result.structured)
+        output = validateContractOutput(contract, result.structured)
       } catch (error) {
         snapshot = await this.settleFailedRole(snapshot, authority, runId, 'invalid-structured-output', errorMessage(error))
         snapshot = await this.block(snapshot, authority, 'evidence_incomplete', `Role ${role} returned invalid structured output`)
@@ -629,7 +772,7 @@ export class MissionRunner {
         snapshot,
         authority,
         host.evidenceStore,
-        reportKind(role, output),
+        reportKind(contract, role, output),
         output,
       )
       snapshot = publishedEvidence.snapshot
@@ -657,7 +800,7 @@ export class MissionRunner {
         snapshot = await this.block(snapshot, authority, 'needs_input', output.question)
         return { snapshot, output, paused: true }
       }
-      return { snapshot, output, paused: false }
+      return { snapshot, output, record: publishedEvidence.record, paused: false }
     } catch (error) {
       if (signal.aborted) {
         if (signal.reason !== CANCELLATION_QUIESCENCE) {
@@ -677,6 +820,121 @@ export class MissionRunner {
         }
       }
     }
+  }
+
+  /**
+   * Drive the v2 Design Protocol until the design is closed or the Mission waits for the user.
+   * Questions, reviews and closure are Kernel records; this loop only runs Roles and reports them.
+   */
+  private async runDesignProtocol(
+    initial: MissionSnapshot,
+    authority: MissionAuthority,
+    host: MissionExecutionHost,
+    signal: AbortSignal,
+  ): Promise<RoleStepResult> {
+    let snapshot = initial
+    for (let step = 0; step < MAX_DESIGN_STEPS; step += 1) {
+      const next = nextDesignStep(snapshot)
+      if (next === 'closed') {
+        return { snapshot: await this.ensureAttemptDesignClosure(snapshot, authority, host.evidenceStore), paused: false }
+      }
+      if (next === 'planner_design') {
+        const planner = await this.executeRole(snapshot, authority, host, 'planner', signal, 'design')
+        if (planner.paused || planner.record === undefined) return { ...planner, paused: true }
+        const output = planner.output as PlannerDesignOutput
+        snapshot = await this.recordDesignRound(
+          planner.snapshot,
+          authority,
+          'planner',
+          planner.record,
+          output.decisions,
+          output.plannerChoices,
+        )
+      } else {
+        const reviewer = await this.executeRole(snapshot, authority, host, 'reviewer', signal, 'design-completeness')
+        if (reviewer.paused || reviewer.record === undefined) return { ...reviewer, paused: true }
+        const output = reviewer.output as DesignReviewOutput
+        snapshot = output.outcome === 'needs_decision'
+          ? await this.recordDesignRound(reviewer.snapshot, authority, 'design-reviewer', reviewer.record, output.decisions, [])
+          : await this.closeDesign(reviewer.snapshot, authority, reviewer.record)
+      }
+      if (snapshot.status === 'BLOCKED') return { snapshot, paused: true }
+    }
+    throw new Error('Design Protocol did not settle within its step bound')
+  }
+
+  private async recordDesignRound(
+    snapshot: MissionSnapshot,
+    authority: MissionAuthority,
+    source: 'planner' | 'design-reviewer',
+    record: EvidenceRecord,
+    decisions: readonly DesignDecisionDraft[],
+    plannerChoices: readonly PlannerChoiceDraft[],
+  ): Promise<MissionSnapshot> {
+    const workspaceFingerprint = await this.observeWorkspace(snapshot)
+    const receipt = await this.options.kernel.dispatch({
+      kind: 'record_design_round',
+      missionId: snapshot.missionId,
+      expectedRevision: snapshot.revision,
+      source,
+      evidenceRecordId: record.recordId,
+      decisions,
+      plannerChoices,
+      ...workspaceFingerprint === undefined ? {} : { workspaceFingerprint },
+    }, authority)
+    return this.options.kernel.snapshot(receipt.missionId, authority)
+  }
+
+  private async closeDesign(
+    snapshot: MissionSnapshot,
+    authority: MissionAuthority,
+    review: EvidenceRecord,
+  ): Promise<MissionSnapshot> {
+    const workspaceFingerprint = await this.observeWorkspace(snapshot)
+    const receipt = await this.options.kernel.dispatch({
+      kind: 'close_design',
+      missionId: snapshot.missionId,
+      expectedRevision: snapshot.revision,
+      reviewEvidenceRecordId: review.recordId,
+      ...workspaceFingerprint === undefined ? {} : { workspaceFingerprint },
+    }, authority)
+    return this.options.kernel.snapshot(receipt.missionId, authority)
+  }
+
+  /** A decision wait may last long; its Workspace Fingerprint lets `decide` detect changes (ADR 0018). */
+  private async observeWorkspace(snapshot: MissionSnapshot): Promise<string | undefined> {
+    return (await this.options.observeWorkspaceForRecovery?.(snapshot))?.workspaceFingerprint
+  }
+
+  /** Publish the closed Ledger as canonical Evidence once per Attempt and closure (ADR 0020). */
+  private async ensureAttemptDesignClosure(
+    snapshot: MissionSnapshot,
+    authority: MissionAuthority,
+    store: RunnerEvidenceStore,
+  ): Promise<MissionSnapshot> {
+    const ledger = snapshot.designLedger
+    const closure = ledger?.closures.at(-1)
+    if (ledger === undefined || closure === undefined || !designClosed(ledger)) {
+      throw new Error('Design Closure Evidence requires a closed Design Ledger')
+    }
+    const existing = latestRecord(snapshot, 'design-closure')
+    if (existing !== undefined) {
+      try {
+        const payload = await store.read(existing)
+        if (isRecord(payload) && payload.throughRound === closure.throughRound) return snapshot
+      } catch {
+        // An unreadable closure record is replaced by a fresh one for this Attempt.
+      }
+    }
+    return (await this.publishEvidence(snapshot, authority, store, 'design-closure', {
+      schemaVersion: 1,
+      missionId: snapshot.missionId,
+      attempt: snapshot.attempt,
+      protocolVersion: 2,
+      throughRound: closure.throughRound,
+      closure,
+      ledger,
+    })).snapshot
   }
 
   private async publishEvidence(
@@ -803,8 +1061,38 @@ export class MissionRunner {
     snapshot: MissionSnapshot,
     role: RoleName,
     store: RunnerEvidenceStore,
+    assignment?: RoleAssignment,
   ): Promise<string> {
     const evidence: Record<string, unknown> = {}
+    if (assignment !== undefined) {
+      for (const kind of assignment === 'design' ? ['context'] : ['context', 'design-round']) {
+        const record = latestRecord(snapshot, kind)
+        if (record !== undefined) evidence[kind] = await store.read(record)
+      }
+      return JSON.stringify({
+        mission: {
+          missionId: snapshot.missionId,
+          attempt: snapshot.attempt,
+          objective: snapshot.objective,
+          acceptanceCriteria: snapshot.acceptanceCriteria,
+          constraints: snapshot.constraints,
+          latestInput: snapshot.inputRecords.at(-1),
+        },
+        assignment,
+        executionContract: DESIGN_EXECUTION_CONTRACTS[assignment],
+        phaseContext: { schemaVersion: 1, stage: assignment, deferredSystemEvidence: DESIGN_DEFERRED_EVIDENCE },
+        designLedger: designLedgerView(snapshot),
+        evidence,
+      })
+    }
+    const binding = designContract(snapshot)
+    const executionContract = binding === undefined
+      ? ROLE_EXECUTION_CONTRACTS[role]
+      : [
+          ...ROLE_EXECUTION_CONTRACTS[role],
+          DESIGN_BINDING_CONTRACT,
+          ...role === 'planner' ? [PLANNER_DECISION_CONTRACT] : [],
+        ]
     const relevantKinds: Readonly<Record<RoleName, readonly string[]>> = {
       planner: ['context'],
       developer: ['context', 'plan'],
@@ -828,11 +1116,12 @@ export class MissionRunner {
         latestInput: snapshot.inputRecords.at(-1),
         previousGate: snapshot.gate,
       },
-      executionContract: ROLE_EXECUTION_CONTRACTS[role],
+      executionContract,
       phaseContext: {
         schemaVersion: 1,
         ...ROLE_PHASE_CONTEXT[role],
       },
+      ...binding === undefined ? {} : { designContract: binding },
       ...role === 'reviewer' ? { assuranceContext: currentAssuranceContext(snapshot) } : {},
       evidence,
       ...priorAttempt === undefined ? {} : { priorAttempt },
@@ -892,8 +1181,10 @@ export class MissionRunner {
     store: RunnerEvidenceStore,
     includeFinal: boolean,
   ): Promise<GateInput> {
+    const designProtocol = protocolVersionOf(snapshot) === 2
     const kinds = [
       'context',
+      ...designProtocol ? ['design-closure'] : [],
       'plan',
       'implementation',
       'verification',
@@ -923,6 +1214,15 @@ export class MissionRunner {
         payloads.set(kind, await store.read(record))
       } catch {
         states.set(kind, { kind, state: 'corrupt' })
+      }
+    }
+
+    if (designProtocol && states.get('design-closure')?.state === 'valid') {
+      const ledger = snapshot.designLedger
+      const closure = ledger !== undefined && designClosed(ledger) ? ledger.closures.at(-1) : undefined
+      const payload = payloads.get('design-closure')
+      if (closure === undefined || !isRecord(payload) || payload.throughRound !== closure.throughRound) {
+        states.set('design-closure', { kind: 'design-closure', state: 'missing' })
       }
     }
 

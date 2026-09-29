@@ -136,6 +136,27 @@ describe('Effective Policy', () => {
     expect(Object.isFrozen(first.verification?.categories.functional)).toBe(true)
   })
 
+  it('freezes Design Budgets so every new Mission runs the v2 Design Protocol', () => {
+    const defaults = createEffectivePolicy(resolveDeploymentConfig(config()), 'fixture')
+    expect(defaults.design).toEqual({
+      schemaVersion: 1,
+      budgets: { maxRounds: 3, maxQuestionsPerRound: 5, maxQuestions: 12 },
+    })
+    expect(Object.isFrozen(defaults.design?.budgets)).toBe(true)
+
+    const tuned = createEffectivePolicy(
+      resolveDeploymentConfig({ ...config(), designBudgets: { maxRounds: 1, maxQuestions: 4 } }),
+      'fixture',
+    )
+    expect(tuned.design?.budgets).toEqual({ maxRounds: 1, maxQuestionsPerRound: 5, maxQuestions: 4 })
+    expect(tuned.digest).not.toBe(defaults.digest)
+
+    for (const designBudgets of [{ maxRounds: 0 }, { maxQuestionsPerRound: 1.5 }, { maxQuestions: -1 }]) {
+      expect(() => resolveDeploymentConfig({ ...config(), designBudgets }))
+        .toThrow(/designBudgets\.\w+ must be a positive safe integer/u)
+    }
+  })
+
   it('rejects embedded credential-shaped command arguments before a Mission can start', () => {
     const invalid = config()
     const functional = invalid.verificationProfiles[0]!.categories.functional

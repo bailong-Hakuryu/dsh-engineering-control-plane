@@ -4,6 +4,18 @@ import { MissionError } from './errors.js'
 import { isMissionPhase, mayAdvance } from './state-machine.js'
 import { evaluateGate } from './gate.js'
 import {
+  DESIGN_CLOSURE_CONFIRM,
+  DESIGN_CLOSURE_REVISIT,
+  designBudgetViolation,
+  designClosed,
+  designFrontier,
+  emptyDesignLedger,
+  frontierDigest,
+  protocolVersionOf,
+  uncoveredUserDecisions,
+  validateDesignDrafts,
+} from './design-ledger.js'
+import {
   activeAssuranceProviderInvocations,
   latestAssuranceResults,
   retryableExternalAssuranceInvocations,
@@ -27,6 +39,7 @@ import type {
   MissionId,
   MissionReceipt,
   MissionSnapshot,
+  RoleAssignment,
   RoleName,
   WriteLeaseState,
 } from './types.js'
@@ -84,6 +97,16 @@ const ASSURANCE_ELIGIBILITY_FAILURE_CODES = new Set<AssuranceEligibilityFailureC
 
 export { createInMemoryMissionStore }
 export { MissionError }
+export {
+  designClosed,
+  designFrontier,
+  frontierDigest,
+  nextDesignStep,
+  protocolVersionOf,
+  DESIGN_CLOSURE_CONFIRM,
+  DESIGN_CLOSURE_REVISIT,
+} from './design-ledger.js'
+export type { DesignStep } from './design-ledger.js'
 export type * from './types.js'
 export type { MissionStore } from './memory-store.js'
 
@@ -107,6 +130,47 @@ function roleForStatus(status: MissionSnapshot['status']): RoleName | undefined 
     case 'REVIEWING': return 'reviewer'
     default: return undefined
   }
+}
+
+/** v2 design work runs in ANALYZING and PLANNING; every other phase keeps its single v1 Role. */
+function roleAssignmentAllowed(
+  snapshot: MissionSnapshot,
+  role: RoleName,
+  assignment: RoleAssignment | undefined,
+): boolean {
+  const designProtocol = protocolVersionOf(snapshot) === 2
+  const designReview = designProtocol && role === 'reviewer' && assignment === 'design-completeness'
+  if (snapshot.status === 'ANALYZING') {
+    return designReview || (designProtocol && role === 'planner' && assignment === 'design')
+  }
+  if (snapshot.status === 'PLANNING' && designReview) return true
+  if (snapshot.status === 'PLANNING' && role === 'planner' && assignment === 'design') return designProtocol
+  return assignment === undefined && roleForStatus(snapshot.status) === role
+}
+
+const DESIGN_REASONS = new Set(['design_decision_required', 'design_budget_exhausted', 'workspace_changed'])
+
+function designPhaseError(snapshot: MissionSnapshot, message: string): MissionError {
+  return new MissionError('illegal_transition', message, {
+    missionId: snapshot.missionId,
+    status: snapshot.status,
+    currentRevision: snapshot.revision,
+  })
+}
+
+/** Require a v2 Mission in a design-capable phase with no open question. */
+function requireDesignWork(snapshot: MissionSnapshot, command: string) {
+  const ledger = snapshot.designLedger
+  if (
+    protocolVersionOf(snapshot) !== 2
+    || ledger === undefined
+    || snapshot.effectivePolicy.design === undefined
+    || (snapshot.status !== 'ANALYZING' && snapshot.status !== 'PLANNING')
+    || designFrontier(snapshot).length > 0
+  ) {
+    throw designPhaseError(snapshot, `Mission '${snapshot.missionId}' cannot ${command} from ${snapshot.status}`)
+  }
+  return { ledger, budgets: snapshot.effectivePolicy.design.budgets, phase: snapshot.status }
 }
 
 function hasSelectedAssuranceProviders(snapshot: MissionSnapshot): boolean {
@@ -443,6 +507,9 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
               constraints: command.input.constraints ?? [],
               effectivePolicy: policy,
               effectivePolicyDigest: policy.digest,
+              ...policy.design === undefined
+                ? { protocolVersion: 1 as const }
+                : { protocolVersion: 2 as const, designLedger: emptyDesignLedger() },
               assuranceProviderSelections: [{
                 schemaVersion: 1,
                 attempt: 1,
@@ -550,10 +617,14 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
         const result = await options.store.update(command.missionId, command.expectedRevision, current => {
           requireRepository(current, authority)
           requireWriteLease(current, authority)
-          if (!mayAdvance(current.status, command.to)) {
+          const designOpen = protocolVersionOf(current) === 2
+            && (command.to === 'PLANNING' || command.to === 'IMPLEMENTING')
+            && (current.designLedger === undefined || !designClosed(current.designLedger))
+          if (!mayAdvance(current.status, command.to) || designOpen) {
             throw new MissionError(
               'illegal_transition',
-              `Mission '${current.missionId}' cannot advance from ${current.status} to ${command.to}`,
+              `Mission '${current.missionId}' cannot advance from ${current.status} to ${command.to}`
+                + (designOpen ? ' before Design Closure' : ''),
               {
                 missionId: current.missionId,
                 status: current.status,
@@ -579,7 +650,7 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
         const result = await options.store.update(command.missionId, command.expectedRevision, current => {
           requireRepository(current, authority)
           if (!restartRecovery && !cancellationRecovery) requireWriteLease(current, authority)
-          if (!isMissionPhase(current.status)) {
+          if (!isMissionPhase(current.status) || DESIGN_REASONS.has(command.reason.code)) {
             throw new MissionError(
               'illegal_transition',
               `Mission '${current.missionId}' cannot be blocked from ${current.status}`,
@@ -650,6 +721,12 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
           }
           if (assuranceExecutionUnavailable(current)) {
             throw unavailableAssuranceExecutionError(current)
+          }
+          if (current.blocked.reason.code === 'design_decision_required') {
+            throw designPhaseError(current, `Mission '${current.missionId}' awaits user decisions; use decide, not resume`)
+          }
+          if (current.blocked.reason.code === 'design_budget_exhausted') {
+            throw designPhaseError(current, `Mission '${current.missionId}' exhausted its Design Budget and can only be cancelled`)
           }
           const resumedAt = options.now()
           const retryableInvocations = retryableExternalAssuranceInvocations(current)
@@ -1188,10 +1265,10 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
         const result = await options.store.update(command.missionId, command.expectedRevision, current => {
           requireRepository(current, authority)
           requireWriteLease(current, authority)
-          const expectedRole = roleForStatus(current.status)
+          const allowedRole = roleAssignmentAllowed(current, command.role, command.assignment)
           const hasLiveRun = current.roleRuns.some(run => run.state === 'starting' || run.state === 'running')
           const duplicateId = current.roleRuns.some(run => run.runId === command.runId)
-          if (expectedRole !== command.role || hasLiveRun || duplicateId || command.runId.trim().length === 0) {
+          if (!allowedRole || hasLiveRun || duplicateId || command.runId.trim().length === 0) {
             throw new MissionError(
               'invalid_role_run',
               `Mission '${current.missionId}' cannot prepare ${command.role} Role Run '${command.runId}' from ${current.status}`,
@@ -1213,6 +1290,7 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
                 missionId: current.missionId,
                 attempt: current.attempt,
                 role: command.role,
+                ...command.assignment === undefined ? {} : { assignment: command.assignment },
                 state: 'starting',
                 createdAt,
                 evidenceRecordIds: [],
@@ -1236,7 +1314,7 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
             run === undefined
             || run.attempt !== current.attempt
             || run.state !== 'starting'
-            || roleForStatus(current.status) !== run.role
+            || !roleAssignmentAllowed(current, run.role, run.assignment)
             || command.trace.provider.trim().length === 0
             || command.trace.providerRunId.trim().length === 0
           ) {
@@ -1284,7 +1362,7 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
             run === undefined
             || run.attempt !== current.attempt
             || (run.state !== 'starting' && run.state !== 'running')
-            || roleForStatus(current.status) !== run.role
+            || !roleAssignmentAllowed(current, run.role, run.assignment)
             || invalidEvidence
             || missingCompletedOutput
             || diagnosticTooLarge
@@ -1314,6 +1392,341 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
                 }
               : record),
             updatedAt: settledAt,
+          }
+        })
+        if (result.kind !== 'updated') return updateError(result, command.missionId)
+        return receipt(result.snapshot)
+      }
+
+      if (command.kind === 'record_design_round') {
+        requireAction(authority, 'orchestrate')
+        const result = await options.store.update(command.missionId, command.expectedRevision, current => {
+          requireRepository(current, authority)
+          requireWriteLease(current, authority)
+          const { ledger, budgets, phase } = requireDesignWork(current, 'record a Design Round')
+          const expectedKind = command.source === 'planner' ? 'design-round' : 'design-review'
+          const evidence = current.evidence.records.find(record => (
+            record.recordId === command.evidenceRecordId
+            && record.attempt === current.attempt
+            && record.kind === expectedKind
+            && !record.redacted
+          ))
+          const reused = ledger.rounds.some(round => round.evidenceRecordId === command.evidenceRecordId)
+            || ledger.closures.some(closure => closure.reviewEvidenceRecordId === command.evidenceRecordId)
+          if (evidence === undefined || reused) {
+            throw new MissionError(
+              'invalid_evidence',
+              `Design Round Evidence '${command.evidenceRecordId}' is not unused ${expectedKind} Evidence of this Attempt`,
+              { missionId: current.missionId, status: current.status, currentRevision: current.revision },
+            )
+          }
+          let drafts: ReturnType<typeof validateDesignDrafts>
+          try {
+            if (command.source === 'design-reviewer' && (command.decisions.length === 0 || command.plannerChoices.length > 0)) {
+              throw new Error('A design-completeness review records only the User Decisions it found missing')
+            }
+            drafts = validateDesignDrafts(ledger, command.decisions, command.plannerChoices)
+          } catch (error) {
+            throw new MissionError(
+              'invalid_design_round',
+              error instanceof Error ? error.message : String(error),
+              { missionId: current.missionId, status: current.status, currentRevision: current.revision },
+            )
+          }
+          if (command.workspaceFingerprint !== undefined && command.workspaceFingerprint.trim().length === 0) {
+            throw new TypeError('Design Round Workspace Fingerprint must not be empty')
+          }
+          const openedAt = options.now()
+          const exhausted = designBudgetViolation(ledger, drafts.decisions.length, budgets)
+          if (exhausted !== undefined) {
+            return {
+              ...current,
+              revision: current.revision + 1,
+              status: 'BLOCKED',
+              blocked: {
+                reason: { code: 'design_budget_exhausted', detail: exhausted },
+                resumeStatus: phase,
+                blockedAt: openedAt,
+                ...command.workspaceFingerprint === undefined
+                  ? {}
+                  : { workspaceFingerprint: command.workspaceFingerprint },
+              },
+              writeLease: releaseWriteLease(current, openedAt),
+              updatedAt: openedAt,
+            }
+          }
+          const round = ledger.rounds.length + 1
+          const decisions = drafts.decisions.map((draft, index) => ({
+            ...draft,
+            decisionId: `D${ledger.decisions.length + index + 1}`,
+            kind: 'user_decision' as const,
+            round,
+            attempt: current.attempt,
+            askedAt: openedAt,
+          }))
+          const designLedger = {
+            ...ledger,
+            rounds: [...ledger.rounds, {
+              round,
+              attempt: current.attempt,
+              source: command.source,
+              phase,
+              decisionIds: decisions.map(decision => decision.decisionId),
+              ...decisions.length === 0 ? {} : { frontierDigest: frontierDigest(decisions) },
+              evidenceRecordId: command.evidenceRecordId,
+              openedAt,
+            }],
+            decisions: [...ledger.decisions, ...decisions],
+            plannerChoices: [
+              ...ledger.plannerChoices,
+              ...drafts.plannerChoices.map(choice => ({ ...choice, round, attempt: current.attempt })),
+            ],
+          }
+          if (decisions.length === 0) {
+            return { ...current, revision: current.revision + 1, designLedger, updatedAt: openedAt }
+          }
+          return {
+            ...current,
+            revision: current.revision + 1,
+            designLedger,
+            status: 'BLOCKED',
+            blocked: {
+              reason: {
+                code: 'design_decision_required',
+                detail: `${decisions.length} design decision(s) await the user`,
+              },
+              resumeStatus: phase,
+              blockedAt: openedAt,
+              ...command.workspaceFingerprint === undefined
+                ? {}
+                : { workspaceFingerprint: command.workspaceFingerprint },
+            },
+            writeLease: releaseWriteLease(current, openedAt),
+            updatedAt: openedAt,
+          }
+        })
+        if (result.kind !== 'updated') return updateError(result, command.missionId)
+        return receipt(result.snapshot)
+      }
+
+      if (command.kind === 'close_design') {
+        requireAction(authority, 'orchestrate')
+        const result = await options.store.update(command.missionId, command.expectedRevision, current => {
+          requireRepository(current, authority)
+          requireWriteLease(current, authority)
+          const { ledger, phase } = requireDesignWork(current, 'close its design')
+          if (!ledger.rounds.some(round => round.source === 'planner') || designClosed(ledger)) {
+            throw designPhaseError(current, `Mission '${current.missionId}' has no open Planner design to close`)
+          }
+          const review = current.evidence.records.find(record => (
+            record.recordId === command.reviewEvidenceRecordId
+            && record.attempt === current.attempt
+            && record.kind === 'design-review'
+            && !record.redacted
+          ))
+          const reused = ledger.rounds.some(round => round.evidenceRecordId === command.reviewEvidenceRecordId)
+            || ledger.closures.some(closure => closure.reviewEvidenceRecordId === command.reviewEvidenceRecordId)
+          if (review === undefined || reused) {
+            throw new MissionError(
+              'invalid_evidence',
+              `Design review Evidence '${command.reviewEvidenceRecordId}' is not unused design-review Evidence of this Attempt`,
+              { missionId: current.missionId, status: current.status, currentRevision: current.revision },
+            )
+          }
+          if (command.workspaceFingerprint !== undefined && command.workspaceFingerprint.trim().length === 0) {
+            throw new TypeError('Design Closure Workspace Fingerprint must not be empty')
+          }
+          const closedAt = options.now()
+          const uncovered = uncoveredUserDecisions(ledger)
+          if (uncovered.length === 0) {
+            return {
+              ...current,
+              revision: current.revision + 1,
+              designLedger: {
+                ...ledger,
+                closures: [...ledger.closures, {
+                  attempt: current.attempt,
+                  throughRound: ledger.rounds.length,
+                  reviewEvidenceRecordId: command.reviewEvidenceRecordId,
+                  closedAt,
+                }],
+              },
+              updatedAt: closedAt,
+            }
+          }
+          const round = ledger.rounds.length + 1
+          const closureDecision = {
+            decisionId: `D${ledger.decisions.length + 1}`,
+            kind: 'design_closure' as const,
+            subjectKey: `design.closure.${round}`,
+            category: 'governance' as const,
+            question: `Confirm ${uncovered.map(decision => decision.decisionId).join(', ')} as the binding design `
+              + 'of this Mission and continue to planning?',
+            options: [
+              { optionId: DESIGN_CLOSURE_CONFIRM, label: 'Confirm the design and continue to planning' },
+              { optionId: DESIGN_CLOSURE_REVISIT, label: 'Revisit: run another design round before planning' },
+            ],
+            recommendedOptionId: DESIGN_CLOSURE_CONFIRM,
+            recommendationRationale: 'An independent design-completeness review found no missing User Decision.',
+            round,
+            attempt: current.attempt,
+            askedAt: closedAt,
+            reviewEvidenceRecordId: command.reviewEvidenceRecordId,
+          }
+          return {
+            ...current,
+            revision: current.revision + 1,
+            designLedger: {
+              ...ledger,
+              rounds: [...ledger.rounds, {
+                round,
+                attempt: current.attempt,
+                source: 'closure' as const,
+                phase,
+                decisionIds: [closureDecision.decisionId],
+                frontierDigest: frontierDigest([closureDecision]),
+                evidenceRecordId: command.reviewEvidenceRecordId,
+                openedAt: closedAt,
+              }],
+              decisions: [...ledger.decisions, closureDecision],
+            },
+            status: 'BLOCKED',
+            blocked: {
+              reason: { code: 'design_decision_required', detail: 'Design Closure awaits user confirmation' },
+              resumeStatus: phase,
+              blockedAt: closedAt,
+              ...command.workspaceFingerprint === undefined
+                ? {}
+                : { workspaceFingerprint: command.workspaceFingerprint },
+            },
+            writeLease: releaseWriteLease(current, closedAt),
+            updatedAt: closedAt,
+          }
+        })
+        if (result.kind !== 'updated') return updateError(result, command.missionId)
+        return receipt(result.snapshot)
+      }
+
+      if (command.kind === 'decide') {
+        requireAction(authority, 'decide')
+        const result = await options.store.update(command.missionId, command.expectedRevision, current => {
+          requireRepository(current, authority)
+          const ledger = current.designLedger
+          const blocked = current.blocked
+          if (
+            protocolVersionOf(current) !== 2
+            || ledger === undefined
+            || current.status !== 'BLOCKED'
+            || blocked?.reason.code !== 'design_decision_required'
+          ) {
+            throw designPhaseError(current, `Mission '${current.missionId}' has no Design Frontier awaiting the user`)
+          }
+          const deny = (message: string) => new MissionError('decision_authority_denied', message, {
+            missionId: current.missionId,
+            status: current.status,
+            currentRevision: current.revision,
+          })
+          const frontier = designFrontier(current)
+          const proof = command.authority
+          if (
+            [proof.principalId, proof.sessionId, proof.messageId].some(value => value.trim().length === 0)
+            || !SHA256.test(proof.messageDigest)
+            || !Number.isSafeInteger(proof.turn)
+            || proof.turn < 0
+            || (proof.grammar !== 'mapping' && proof.grammar !== 'accept_all')
+          ) {
+            throw deny('Decision Authority is incomplete')
+          }
+          if (proof.missionRevision !== current.revision) throw deny('Decision Authority is bound to another Mission revision')
+          if (proof.frontierDigest !== frontierDigest(frontier)) throw deny('Decision Authority is bound to another Design Frontier')
+          if (ledger.resolutions.some(resolution => resolution.authority.messageId === proof.messageId)) {
+            throw deny('Decision Message was already used')
+          }
+          if (command.resolutions.length === 0) throw deny('Decision resolves no question')
+          const open = new Map(frontier.map(decision => [decision.decisionId, decision]))
+          const chosen = new Set<string>()
+          for (const resolution of command.resolutions) {
+            const decision = open.get(resolution.decisionId)
+            if (
+              decision === undefined
+              || chosen.has(resolution.decisionId)
+              || !decision.options.some(option => option.optionId === resolution.optionId)
+            ) {
+              throw deny(`'${resolution.decisionId}=${resolution.optionId}' is not a listed answer of the current Frontier`)
+            }
+            chosen.add(resolution.decisionId)
+          }
+          if (
+            proof.grammar === 'accept_all'
+            && (chosen.size !== frontier.length
+              || command.resolutions.some(resolution => resolution.optionId !== open.get(resolution.decisionId)?.recommendedOptionId))
+          ) {
+            throw deny('accept all resolves exactly the recommended answer of every current question')
+          }
+          const resolvedAt = options.now()
+          const resolutions = command.resolutions.map(resolution => ({
+            decisionId: resolution.decisionId,
+            optionId: resolution.optionId,
+            acceptedRecommendation: resolution.optionId === open.get(resolution.decisionId)?.recommendedOptionId,
+            resolvedAt,
+            authority: { ...proof },
+          }))
+          const confirmedClosures = command.resolutions.flatMap(resolution => {
+            const decision = open.get(resolution.decisionId)
+            if (
+              decision?.kind !== 'design_closure'
+              || resolution.optionId !== DESIGN_CLOSURE_CONFIRM
+              || decision.reviewEvidenceRecordId === undefined
+            ) return []
+            return [{
+              attempt: current.attempt,
+              throughRound: decision.round,
+              reviewEvidenceRecordId: decision.reviewEvidenceRecordId,
+              closureDecisionId: decision.decisionId,
+              closedAt: resolvedAt,
+            }]
+          })
+          const decided = {
+            ...current,
+            revision: current.revision + 1,
+            designLedger: {
+              ...ledger,
+              resolutions: [...ledger.resolutions, ...resolutions],
+              closures: [...ledger.closures, ...confirmedClosures],
+            },
+            updatedAt: resolvedAt,
+          }
+          const remaining = frontier.length - chosen.size
+          if (remaining > 0) {
+            return {
+              ...decided,
+              blocked: {
+                ...blocked,
+                reason: { code: 'design_decision_required' as const, detail: `${remaining} design decision(s) await the user` },
+              },
+            }
+          }
+          if (
+            blocked.workspaceFingerprint !== undefined
+            && command.observedWorkspaceFingerprint !== blocked.workspaceFingerprint
+          ) {
+            return {
+              ...decided,
+              blocked: {
+                ...blocked,
+                reason: {
+                  code: 'workspace_changed' as const,
+                  detail: 'The workspace changed while the Mission waited for design decisions',
+                },
+                blockedAt: resolvedAt,
+              },
+            }
+          }
+          const { blocked: _answered, ...unblocked } = decided
+          return {
+            ...unblocked,
+            status: blocked.resumeStatus,
+            writeLease: activateWriteLease(current, authority, resolvedAt),
           }
         })
         if (result.kind !== 'updated') return updateError(result, command.missionId)
@@ -1353,6 +1766,21 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
                 currentRevision: current.revision,
               },
             )
+          }
+          if (protocolVersionOf(current) === 2) {
+            const closure = command.input.requiredEvidence.find(item => item.kind === 'design-closure')
+            const closed = current.designLedger !== undefined && designClosed(current.designLedger)
+            if (closure === undefined || (closure.state === 'valid' && !closed)) {
+              throw new MissionError(
+                'invalid_evidence',
+                `Mission '${current.missionId}' Gate input does not account for its Design Closure`,
+                {
+                  missionId: current.missionId,
+                  status: current.status,
+                  currentRevision: current.revision,
+                },
+              )
+            }
           }
           const gate = evaluateGate(command.input)
           const decidedAt = options.now()

@@ -4,6 +4,10 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type { ToolRestriction } from '@deepseek-ai/dsh-tools'
+import {
+  deriveDecisionAuthority,
+  type DecisionResolutionInput,
+} from './adapters/decision-authority.js'
 import { GitRepositoryAdapter } from './adapters/git-repository.js'
 import { HarnessCommandExecutor } from './adapters/harness-command-executor.js'
 import { HarnessRoleExecutor, type HarnessRolePolicy } from './adapters/harness-role-executor.js'
@@ -110,6 +114,12 @@ export interface MissionReworkRequest {
   readonly missionId: MissionId | string
   readonly expectedRevision: number
   readonly instructions?: string
+}
+
+export interface MissionDecideRequest {
+  readonly missionId: MissionId | string
+  readonly expectedRevision: number
+  readonly resolutions: readonly DecisionResolutionInput[]
 }
 
 const ROLE_NAMES = ['planner', 'developer', 'tester', 'reviewer'] as const satisfies readonly RoleName[]
@@ -296,6 +306,50 @@ export class EngineeringControlPlane extends Service {
     const snapshot = await runtime.kernel.snapshot(receipt.missionId, acquiringAuthority)
     const executionAuthority = this.executionAuthority(acquiringAuthority, snapshot)
     runtime.runner.launch(snapshot.missionId, executionAuthority, this.host(runtime, agent, snapshot))
+    return receipt
+  }
+
+  /**
+   * Record the user's answers to the open Design Frontier (ADR 0017, ADR 0022).
+   * Authority comes from the caller's own human message, never from the tool
+   * arguments alone. Answering the last question reacquires the Write Lease and
+   * relaunches the Runner unless the workspace changed during the wait (ADR 0018).
+   */
+  async decide(agent: Agent, request: MissionDecideRequest, signal: AbortSignal): Promise<MissionReceipt> {
+    this.assuranceProviders.closeRegistration()
+    const runtime = await this.runtime()
+    const missionAuthority = await this.controlAuthority(runtime, agent, ['read', 'decide'], signal)
+    const before = await runtime.kernel.snapshot(request.missionId, missionAuthority)
+    assertExpectedRevision(before, request.expectedRevision)
+    const decisionAuthority = deriveDecisionAuthority({
+      session: agent.session,
+      snapshot: before,
+      resolutions: request.resolutions,
+    })
+    const observed = await this.gitForPolicy(before.effectivePolicy).observe(before.repository.canonicalRoot, signal)
+    if (observed.branch !== before.repository.branch || observed.head !== before.repository.head) {
+      throw new Error('Mission cannot continue because its frozen Git branch or HEAD changed')
+    }
+    const acquiringAuthority = { ...missionAuthority, leaseHolderId: this.leaseHolderId }
+    const receipt = await runtime.kernel.dispatch({
+      kind: 'decide',
+      missionId: before.missionId,
+      expectedRevision: request.expectedRevision,
+      resolutions: request.resolutions.map(resolution => ({
+        decisionId: resolution.decisionId,
+        optionId: resolution.optionId,
+      })),
+      authority: decisionAuthority,
+      observedWorkspaceFingerprint: observed.workspaceFingerprint,
+    }, acquiringAuthority)
+    if (isMissionPhase(receipt.status)) {
+      const snapshot = await runtime.kernel.snapshot(receipt.missionId, acquiringAuthority)
+      const executionAuthority = this.executionAuthority(
+        { ...acquiringAuthority, actions: ['read', 'orchestrate'] },
+        snapshot,
+      )
+      runtime.runner.launch(snapshot.missionId, executionAuthority, this.host(runtime, agent, snapshot))
+    }
     return receipt
   }
 

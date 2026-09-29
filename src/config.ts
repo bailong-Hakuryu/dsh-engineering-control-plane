@@ -2,6 +2,7 @@ import z from '@deepseek-ai/schemastery'
 import type { AssuranceProviderActivation } from './assurance-provider/contracts.js'
 import type {
   EffectiveArtifactBudgets,
+  EffectiveDesignBudgets,
   RoleName,
 } from './kernel/types.js'
 
@@ -56,6 +57,8 @@ export interface Config {
   repositories: RepositoryMappingConfig[]
   verificationProfiles: VerificationProfileConfig[]
   artifactBudgets?: Partial<EffectiveArtifactBudgets>
+  /** Design Protocol limits frozen into each new Mission (ADR 0013). */
+  designBudgets?: Partial<EffectiveDesignBudgets>
   database?: DatabaseConfig
   gitCommand?: string
   gitCommandTimeoutMs?: number
@@ -131,6 +134,11 @@ export const Config: z<Config> = z.object({
     maxUntrackedFiles: z.number().default(256),
     maxUntrackedBytes: z.number().default(32 * 1024 * 1024),
   }),
+  designBudgets: z.object({
+    maxRounds: z.number().default(3),
+    maxQuestionsPerRound: z.number().default(5),
+    maxQuestions: z.number().default(12),
+  }),
   database: z.object({
     journalMode: z.union(['wal', 'delete', 'truncate', 'persist'] as const).default('wal'),
     busyTimeoutMs: z.number().default(5_000),
@@ -139,6 +147,12 @@ export const Config: z<Config> = z.object({
   gitCommandTimeoutMs: z.number().default(30_000),
   terminationGraceMs: z.number().default(2_000),
 })
+
+export const DEFAULT_DESIGN_BUDGETS: EffectiveDesignBudgets = {
+  maxRounds: 3,
+  maxQuestionsPerRound: 5,
+  maxQuestions: 12,
+}
 
 export const DEFAULT_ARTIFACT_BUDGETS: EffectiveArtifactBudgets = {
   maxRecordBytes: 16 * 1024 * 1024,

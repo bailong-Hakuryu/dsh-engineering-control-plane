@@ -4,6 +4,33 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- **Design Protocol (ADR 0096):** new Missions record Protocol Version 2. Before
+  planning, a read-only Planner design pass asks the user structured questions
+  with options and a recommendation. An independent design-completeness review
+  may add missing questions, and after any User Decision the user confirms
+  Design Closure. The Kernel refuses to plan until the design is closed. Existing
+  Missions stay on Protocol Version 1 and run unchanged.
+- New sixth tool `mission_decide`. It accepts only the answers the user typed
+  in the current turn (`D1=A D2=B`, or `全部接受` / `accept all`). Each answer is
+  bound to the message, the Mission revision, and the questions shown, and can
+  be used once. Model-only, plugin-injected, delegated, and altered answers are
+  rejected.
+- A decision wait releases the Write Lease. The last answer reacquires it, or
+  leaves the Mission blocked with `workspace_changed` if the workspace changed
+  meanwhile. `mission_resume` cannot answer design questions.
+- New `designBudgets` configuration (default 3 rounds, 5 questions per round,
+  12 in total), frozen into each Mission's Effective Policy. Exhausting a
+  budget blocks the Mission with `design_budget_exhausted`; it can then only be
+  cancelled.
+- Design rounds, design reviews, and the closed Ledger with every answer's
+  provenance are published as Evidence. The v2 Quality Gate requires the
+  `design-closure` record, and later Roles receive the answers as a binding
+  `designContract`.
+- `mission_status` adds `protocolVersion`, the open questions with their reply
+  syntax, and the recorded answers. Role runs name their design assignment,
+  and the Mission card shows the questions in Chinese and English.
+- Role subagent labels name a design assignment (`planner · design · …`).
+
 ## [0.2.2] - 2026-09-28
 
 - Admit DeepSeek Harness `0.2.0-rc.1` into the exact peer disjunction

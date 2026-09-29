@@ -98,6 +98,7 @@ class StubControlPlane extends Service {
   readonly resumes: unknown[] = []
   readonly cancels: unknown[] = []
   readonly reworks: unknown[] = []
+  readonly decisions: unknown[] = []
 
   constructor(ctx: Context) {
     super(ctx, 'engineeringControlPlane')
@@ -114,8 +115,10 @@ class StubControlPlane extends Service {
     })
   }
 
+  statusSnapshot: MissionSnapshot | undefined
+
   status(): Promise<MissionSnapshot> {
-    return Promise.resolve(snapshot())
+    return Promise.resolve(this.statusSnapshot ?? snapshot())
   }
 
   resume(_agent: Agent, request: unknown): Promise<MissionReceipt> {
@@ -131,6 +134,84 @@ class StubControlPlane extends Service {
   rework(_agent: Agent, request: unknown): Promise<MissionReceipt> {
     this.reworks.push(request)
     return Promise.resolve({ missionId, revision: 212, status: 'PLANNING', attempt: 3, acceptedAt: 'now' })
+  }
+
+  decide(_agent: Agent, request: unknown): Promise<MissionReceipt> {
+    this.decisions.push(request)
+    return Promise.resolve({ missionId, revision: 212, status: 'ANALYZING', attempt: 1, acceptedAt: 'now' })
+  }
+}
+
+function designSnapshot(code: 'design_decision_required' | 'design_budget_exhausted' | 'workspace_changed'): MissionSnapshot {
+  const option = (optionId: string, label: string) => ({ optionId, label })
+  return {
+    ...snapshot(),
+    status: 'BLOCKED',
+    attempt: 1,
+    protocolVersion: 2,
+    blocked: {
+      reason: { code, detail: 'fixture' },
+      resumeStatus: 'ANALYZING',
+      blockedAt: '2026-09-29T11:00:00.000Z',
+    },
+    designLedger: {
+      schemaVersion: 1,
+      rounds: [{
+        round: 1,
+        attempt: 1,
+        source: 'planner',
+        phase: 'ANALYZING',
+        decisionIds: ['D1', 'D2'],
+        frontierDigest: `sha256:${'d'.repeat(64)}`,
+        openedAt: '2026-09-29T11:00:00.000Z',
+      }],
+      decisions: [
+        {
+          decisionId: 'D1',
+          kind: 'user_decision',
+          round: 1,
+          attempt: 1,
+          askedAt: '2026-09-29T11:00:00.000Z',
+          subjectKey: 'scope.postinstall',
+          category: 'scope',
+          question: 'Remove the broken postinstall script?',
+          options: [option('A', 'Remove it'), { ...option('B', 'Keep it'), consequence: 'Installs keep failing.' }],
+          recommendedOptionId: 'A',
+          recommendationRationale: 'It runs a deleted file.',
+        },
+        {
+          decisionId: 'D2',
+          kind: 'user_decision',
+          round: 1,
+          attempt: 1,
+          askedAt: '2026-09-29T11:00:00.000Z',
+          subjectKey: 'behavior.port-zero',
+          category: 'behavior',
+          question: 'Should port 0 be rejected?',
+          options: [option('A', 'Reject 0'), option('B', 'Accept 0')],
+          recommendedOptionId: 'A',
+          recommendationRationale: 'The CLI documents 1-65535.',
+        },
+      ],
+      plannerChoices: [],
+      resolutions: [{
+        decisionId: 'D2',
+        optionId: 'B',
+        acceptedRecommendation: false,
+        resolvedAt: '2026-09-29T11:01:00.000Z',
+        authority: {
+          principalId: 'human:session',
+          sessionId: 'session',
+          turn: 2,
+          messageId: 'message-1',
+          messageDigest: `sha256:${'e'.repeat(64)}`,
+          grammar: 'mapping',
+          missionRevision: 210,
+          frontierDigest: `sha256:${'d'.repeat(64)}`,
+        },
+      }],
+      closures: [],
+    },
   }
 }
 
@@ -162,9 +243,9 @@ function resultValue(result: ToolExecutionResult): Record<string, unknown> {
 }
 
 describe('Mission tool Adapter', () => {
-  it('registers exactly five closed-schema tools', async () => {
+  it('registers exactly six closed-schema tools', async () => {
     const { ctx } = await harness()
-    const names = ['mission_start', 'mission_status', 'mission_resume', 'mission_cancel', 'mission_rework']
+    const names = ['mission_start', 'mission_status', 'mission_resume', 'mission_cancel', 'mission_rework', 'mission_decide']
     expect(names.map(name => ctx.tools.get(name)?.name)).toEqual(names)
     for (const name of names) {
       expect(ctx.tools.get(name)?.parameters).toMatchObject({ additionalProperties: false })
@@ -391,5 +472,62 @@ describe('Mission tool Adapter', () => {
     expect(service.resumes).toEqual([{ missionId, expectedRevision: 7, supplementalContext: 'answer' }])
     expect(service.cancels).toEqual([{ missionId, expectedRevision: 8, reason: 'stop' }])
     expect(service.reworks).toEqual([{ missionId, expectedRevision: 9, instructions: 'fix finding' }])
+  })
+
+  it('passes exactly the user mapping through mission_decide and rejects extra fields', async () => {
+    const { ctx, service } = await harness()
+    const resolutions = [{ decisionId: 'D1', optionId: 'A' }]
+    const result = await execute(ctx, 'mission_decide', { missionId, expectedRevision: 5, resolutions })
+
+    expect(resultValue(result)).toMatchObject({ missionId, status: 'ANALYZING' })
+    expect(service.decisions).toEqual([{ missionId, expectedRevision: 5, resolutions }])
+    const forged = await execute(ctx, 'mission_decide', { missionId, expectedRevision: 5, resolutions, answeredBy: 'user' })
+    expect(forged.isError).toBe(true)
+    expect(service.decisions).toHaveLength(1)
+    expect(ctx.tools.get('mission_decide')?.description).toContain('never choose')
+  })
+
+  it('projects the open Design Frontier, its reply syntax, and the recorded answers', async () => {
+    const { ctx, service } = await harness()
+    service.statusSnapshot = designSnapshot('design_decision_required')
+    const value = resultValue(await execute(ctx, 'mission_status', { missionId }))
+
+    expect(value['protocolVersion']).toBe(2)
+    expect(value['legalNextActions']).toEqual(['mission_status', 'mission_decide', 'mission_cancel'])
+    expect(value['design']).toEqual({
+      closed: false,
+      frontier: [{
+        decisionId: 'D1',
+        kind: 'user_decision',
+        category: 'scope',
+        question: 'Remove the broken postinstall script?',
+        options: [
+          { optionId: 'A', label: 'Remove it' },
+          { optionId: 'B', label: 'Keep it', consequence: 'Installs keep failing.' },
+        ],
+        recommendedOptionId: 'A',
+        recommendationRationale: 'It runs a deleted file.',
+      }],
+      replySyntax: 'Reply in chat with D1=A (answer any listed question as ID=option), or 全部接受 / accept all for every recommended answer.',
+      resolved: [{
+        decisionId: 'D2',
+        question: 'Should port 0 be rejected?',
+        optionId: 'B',
+        label: 'Accept 0',
+        acceptedRecommendation: false,
+      }],
+      resolvedTruncated: false,
+    })
+  })
+
+  it('offers only cancellation after an exhausted Design Budget and Resume after a workspace change', () => {
+    expect(missionTools.statusValue(designSnapshot('design_budget_exhausted')).legalNextActions)
+      .toEqual(['mission_status', 'mission_cancel'])
+    expect(missionTools.statusValue(designSnapshot('workspace_changed')).legalNextActions)
+      .toEqual(['mission_status', 'mission_resume', 'mission_cancel'])
+    expect(missionTools.statusValue(snapshot())).toMatchObject({ protocolVersion: 1, design: null })
+    const designRun = { ...snapshot().roleRuns[0]!, assignment: 'design' as const }
+    expect(missionTools.statusValue({ ...snapshot(), roleRuns: [designRun] }).roleRuns)
+      .toMatchObject([{ role: 'planner', assignment: 'design' }])
   })
 })

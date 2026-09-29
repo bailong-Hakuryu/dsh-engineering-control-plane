@@ -14,6 +14,7 @@ import type {
   MissionStatus,
 } from './kernel/index.js'
 import { retryableExternalAssuranceInvocations } from './kernel/assurance-retry.js'
+import { designClosed, designFrontier, protocolVersionOf } from './kernel/design-ledger.js'
 import type {} from './index.js'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -34,6 +35,7 @@ export function missionCommandPrompt(objective: string): string {
     'Start a governed Engineering Control Plane Mission for the user objective below.',
     'Call mission_start before making repository changes. Derive observable acceptance criteria and explicit safety constraints from the objective and current workspace.',
     'After acceptance, let the Mission runtime own implementation and verification; report authoritative receipts and follow only legalNextActions from mission_status.',
+    'When the Mission waits for design decisions, show the user each question, its options and the recommendation with the reply syntax, and call mission_decide only with the answers the user typed.',
     '',
     'User objective:',
     objective,
@@ -73,6 +75,7 @@ const STATUS_SCHEMA = {
     revision: { type: 'integer', required: true },
     status: { type: 'string', required: true, enum: MISSION_STATUSES },
     attempt: { type: 'integer', required: true },
+    protocolVersion: { type: 'integer', required: true, enum: [1, 2] },
     effectivePolicyDigest: { type: 'string', required: true },
     repository: {
       type: 'object',
@@ -111,6 +114,9 @@ const STATUS_SCHEMA = {
                 'command_timeout',
                 'evidence_incomplete',
                 'policy_violation',
+                'design_decision_required',
+                'design_budget_exhausted',
+                'workspace_changed',
               ],
             },
             detail: { type: 'string' },
@@ -185,6 +191,7 @@ const STATUS_SCHEMA = {
           runId: { type: 'string', required: true },
           attempt: { type: 'integer', required: true },
           role: { type: 'string', required: true, enum: ['planner', 'developer', 'tester', 'reviewer'] },
+          assignment: { type: 'string', enum: ['design', 'design-completeness'] },
           state: { type: 'string', required: true, enum: ['starting', 'running', 'completed', 'failed', 'aborted'] },
           provider: { type: 'string' },
           providerRunId: { type: 'string' },
@@ -212,6 +219,66 @@ const STATUS_SCHEMA = {
         },
       },
     },
+    design: {
+      oneOf: [
+        { type: 'null' },
+        {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            closed: { type: 'boolean', required: true },
+            frontier: {
+              type: 'array',
+              required: true,
+              description: 'Open User Decisions. Show every question, option and recommendation to the user verbatim.',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  decisionId: { type: 'string', required: true },
+                  kind: { type: 'string', required: true, enum: ['user_decision', 'design_closure'] },
+                  category: { type: 'string', required: true },
+                  question: { type: 'string', required: true },
+                  options: {
+                    type: 'array',
+                    required: true,
+                    items: {
+                      type: 'object',
+                      additionalProperties: false,
+                      properties: {
+                        optionId: { type: 'string', required: true },
+                        label: { type: 'string', required: true },
+                        consequence: { type: 'string' },
+                      },
+                    },
+                  },
+                  recommendedOptionId: { type: 'string', required: true },
+                  recommendationRationale: { type: 'string', required: true },
+                },
+              },
+            },
+            replySyntax: { type: 'string', description: 'How the user answers in chat; show it with the questions.' },
+            resolved: {
+              type: 'array',
+              required: true,
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  decisionId: { type: 'string', required: true },
+                  question: { type: 'string', required: true },
+                  optionId: { type: 'string', required: true },
+                  label: { type: 'string', required: true },
+                  acceptedRecommendation: { type: 'boolean', required: true },
+                },
+              },
+            },
+            resolvedTruncated: { type: 'boolean', required: true },
+          },
+        },
+      ],
+      required: true,
+    },
     roleRunsTruncated: { type: 'boolean', required: true },
     evidenceTruncated: { type: 'boolean', required: true },
     assuranceResultsTruncated: { type: 'boolean', required: true },
@@ -220,7 +287,7 @@ const STATUS_SCHEMA = {
       required: true,
       items: {
         type: 'string',
-        enum: ['mission_status', 'mission_resume', 'mission_cancel', 'mission_rework'],
+        enum: ['mission_status', 'mission_resume', 'mission_cancel', 'mission_rework', 'mission_decide'],
       },
     },
   },
@@ -239,6 +306,7 @@ type StatusValue = {
   revision: number
   status: MissionStatus
   attempt: number
+  protocolVersion: 1 | 2
   effectivePolicyDigest: string
   repository: { canonicalRoot: string; branch: string; head: string }
   writeLease: { fencingToken: number; active: boolean }
@@ -266,6 +334,7 @@ type StatusValue = {
     runId: string
     attempt: number
     role: 'planner' | 'developer' | 'tester' | 'reviewer'
+    assignment?: 'design' | 'design-completeness'
     state: 'starting' | 'running' | 'completed' | 'failed' | 'aborted'
     provider?: string
     providerRunId?: string
@@ -283,16 +352,39 @@ type StatusValue = {
     redacted: boolean
     createdAt: string
   }[]
+  design: null | {
+    closed: boolean
+    frontier: {
+      decisionId: string
+      kind: 'user_decision' | 'design_closure'
+      category: string
+      question: string
+      options: { optionId: string; label: string; consequence?: string }[]
+      recommendedOptionId: string
+      recommendationRationale: string
+    }[]
+    replySyntax?: string
+    resolved: {
+      decisionId: string
+      question: string
+      optionId: string
+      label: string
+      acceptedRecommendation: boolean
+    }[]
+    resolvedTruncated: boolean
+  }
   roleRunsTruncated: boolean
   evidenceTruncated: boolean
   assuranceResultsTruncated: boolean
-  legalNextActions: ('mission_status' | 'mission_resume' | 'mission_cancel' | 'mission_rework')[]
+  legalNextActions: ('mission_status' | 'mission_resume' | 'mission_cancel' | 'mission_rework' | 'mission_decide')[]
 }
 
 const MAX_STATUS_ROLE_RUNS = 64
 const MAX_STATUS_EVIDENCE = 128
 const MAX_STATUS_ASSURANCE_RESULTS = 64
 const MAX_STATUS_TEXT = 4_096
+const MAX_STATUS_FRONTIER = 32
+const MAX_STATUS_RESOLVED = 32
 
 function requireAgent(exec: ToolRunContext, toolName: string): Agent {
   if (exec.agent === undefined) throw new Error(`${toolName} requires a calling Agent`)
@@ -341,6 +433,10 @@ function legalNextActions(snapshot: MissionSnapshot): StatusValue['legalNextActi
     ?.find(selection => selection.attempt === snapshot.attempt)
     ?.providers.length ?? 0) > 0
   if (snapshot.status === 'BLOCKED') {
+    if (snapshot.blocked?.reason.code === 'design_decision_required') {
+      return ['mission_status', 'mission_decide', 'mission_cancel']
+    }
+    if (snapshot.blocked?.reason.code === 'design_budget_exhausted') return ['mission_status', 'mission_cancel']
     if (
       snapshot.blocked?.reason.code === 'assurance_execution_unavailable'
       || (
@@ -362,6 +458,49 @@ function legalNextActions(snapshot: MissionSnapshot): StatusValue['legalNextActi
   return ['mission_status', 'mission_cancel']
 }
 
+/** The Design Ledger as the model must present it to the user; null for a v1 Mission. */
+function designValue(snapshot: MissionSnapshot): StatusValue['design'] {
+  const ledger = snapshot.designLedger
+  if (protocolVersionOf(snapshot) !== 2 || ledger === undefined) return null
+  const frontier = designFrontier(snapshot).slice(0, MAX_STATUS_FRONTIER)
+  const questions = new Map(ledger.decisions.map(decision => [decision.decisionId, decision]))
+  const resolutions = ledger.resolutions.slice(-MAX_STATUS_RESOLVED)
+  const example = frontier.map(decision => `${decision.decisionId}=${decision.recommendedOptionId}`).join(' ')
+  return {
+    closed: designClosed(ledger),
+    frontier: frontier.map(decision => ({
+      decisionId: decision.decisionId,
+      kind: decision.kind,
+      category: decision.category,
+      question: boundedText(decision.question),
+      options: decision.options.map(option => ({
+        optionId: option.optionId,
+        label: boundedText(option.label),
+        ...option.consequence === undefined ? {} : { consequence: boundedText(option.consequence) },
+      })),
+      recommendedOptionId: decision.recommendedOptionId,
+      recommendationRationale: boundedText(decision.recommendationRationale),
+    })),
+    ...frontier.length === 0
+      ? {}
+      : {
+          replySyntax: `Reply in chat with ${example} (answer any listed question as ID=option), `
+            + 'or 全部接受 / accept all for every recommended answer.',
+        },
+    resolved: resolutions.map((resolution) => {
+      const question = questions.get(resolution.decisionId)
+      return {
+        decisionId: resolution.decisionId,
+        question: boundedText(question?.question ?? ''),
+        optionId: resolution.optionId,
+        label: boundedText(question?.options.find(option => option.optionId === resolution.optionId)?.label ?? ''),
+        acceptedRecommendation: resolution.acceptedRecommendation,
+      }
+    }),
+    resolvedTruncated: ledger.resolutions.length > resolutions.length,
+  }
+}
+
 /** Produce the intentionally bounded model projection; durable truth remains in the Kernel. */
 export function statusValue(snapshot: MissionSnapshot): StatusValue {
   const selectedRoleRuns = snapshot.roleRuns.slice(-MAX_STATUS_ROLE_RUNS)
@@ -373,6 +512,7 @@ export function statusValue(snapshot: MissionSnapshot): StatusValue {
     revision: snapshot.revision,
     status: snapshot.status,
     attempt: snapshot.attempt,
+    protocolVersion: protocolVersionOf(snapshot),
     effectivePolicyDigest: snapshot.effectivePolicyDigest,
     repository: {
       canonicalRoot: boundedText(snapshot.repository.canonicalRoot),
@@ -419,6 +559,7 @@ export function statusValue(snapshot: MissionSnapshot): StatusValue {
       runId: run.runId,
       attempt: run.attempt,
       role: run.role,
+      ...run.assignment === undefined ? {} : { assignment: run.assignment },
       state: run.state,
       ...run.trace === undefined
         ? {}
@@ -440,6 +581,7 @@ export function statusValue(snapshot: MissionSnapshot): StatusValue {
       redacted: record.redacted,
       createdAt: record.createdAt,
     })),
+    design: designValue(snapshot),
     roleRunsTruncated: snapshot.roleRuns.length > selectedRoleRuns.length,
     evidenceTruncated: snapshot.evidence.records.length > selectedEvidence.length,
     assuranceResultsTruncated: (snapshot.assuranceResults?.length ?? 0) > selectedAssuranceResults.length,
@@ -457,7 +599,7 @@ const STATUS_OUTPUT = {
   render: (_args: unknown, value: StatusValue) => [{ type: 'text' as const, text: JSON.stringify(value) }],
 }
 
-/** Register the five explicit Mission controls over the root Service Capability. */
+/** Register the six explicit Mission controls over the root Service Capability. */
 export function apply(ctx: Context): void {
   ctx.tools.register(strictTool(defineTool({
     name: 'mission_start',
@@ -500,7 +642,9 @@ export function apply(ctx: Context): void {
   ctx.tools.register(strictTool(defineTool({
     name: 'mission_status',
     description:
-      'Read the bounded authoritative snapshot of one Mission. Use its exact revision for any subsequent mutation.',
+      'Read the bounded authoritative snapshot of one Mission. Use its exact revision for any subsequent mutation. '
+      + 'When legalNextActions includes mission_decide, show the user every design.frontier question with its '
+      + 'options, recommendation and design.replySyntax, then wait for the user to answer.',
     parameters: {
       missionId: { type: 'string', required: true, description: 'Exact Mission id returned by mission_start.' },
     },
@@ -567,6 +711,46 @@ export function apply(ctx: Context): void {
         missionId: args.missionId,
         expectedRevision: args.expectedRevision,
         ...args.instructions === undefined ? {} : { instructions: args.instructions },
+      }, exec.signal))
+    },
+  })))
+
+  ctx.tools.register(strictTool(defineTool({
+    name: 'mission_decide',
+    description:
+      "Record the user's answers to the open Design Frontier of an exact BLOCKED Mission revision whose "
+      + 'legalNextActions include mission_decide. First show the user every design.frontier question with its options, '
+      + 'recommendation and design.replySyntax. Call only after the user has replied in this turn with the Decision '
+      + 'Message grammar: D1=A D2=B for any listed questions, or 全部接受 / accept all for every recommended answer. '
+      + 'Pass exactly the mapping the user typed; never choose, infer, complete, or reinterpret answers for the user. '
+      + "The host checks the call against the user's own message and rejects anything else.",
+    parameters: {
+      missionId: { type: 'string', required: true },
+      expectedRevision: { type: 'integer', required: true },
+      resolutions: {
+        type: 'array',
+        required: true,
+        description: 'The user answers exactly as typed, one entry per answered question.',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            decisionId: { type: 'string', required: true, description: 'A design.frontier decisionId such as D1.' },
+            optionId: { type: 'string', required: true, description: 'The option letter the user chose.' },
+          },
+        },
+      },
+    },
+    output: RECEIPT_OUTPUT,
+    async execute(args, exec) {
+      const agent = requireAgent(exec, 'mission_decide')
+      return receiptValue(await ctx.engineeringControlPlane.decide(agent, {
+        missionId: args.missionId,
+        expectedRevision: args.expectedRevision,
+        resolutions: args.resolutions.map(resolution => ({
+          decisionId: resolution.decisionId,
+          optionId: resolution.optionId,
+        })),
       }, exec.signal))
     },
   })))

@@ -19,10 +19,11 @@ import type {
   RolePolicyConfig,
   VerificationProfileConfig,
 } from './config.js'
-import { DEFAULT_ARTIFACT_BUDGETS } from './config.js'
+import { DEFAULT_ARTIFACT_BUDGETS, DEFAULT_DESIGN_BUDGETS } from './config.js'
 import { canonicalizeEvidence } from './evidence/filesystem-store.js'
 import type {
   EffectiveArtifactBudgets,
+  EffectiveDesignBudgets,
   EffectivePolicy,
   EffectiveRolePolicy,
   EffectiveVerificationProfile,
@@ -65,6 +66,7 @@ export interface ResolvedDeploymentConfig {
   readonly harnessRolePolicies: Readonly<Record<RoleName, HarnessRolePolicy>>
   readonly verificationProfiles: ReadonlyMap<string, EffectiveVerificationProfile>
   readonly artifactBudgets: EffectiveArtifactBudgets
+  readonly designBudgets: EffectiveDesignBudgets
   readonly gitCommand: string
   readonly gitCommandTimeoutMs: number
   readonly terminationGraceMs: number
@@ -308,6 +310,21 @@ export function resolveDeploymentConfig(config: Config): ResolvedDeploymentConfi
     ),
   }
 
+  const designBudgets: EffectiveDesignBudgets = {
+    maxRounds: positiveInteger(
+      'designBudgets.maxRounds',
+      config.designBudgets?.maxRounds ?? DEFAULT_DESIGN_BUDGETS.maxRounds,
+    ),
+    maxQuestionsPerRound: positiveInteger(
+      'designBudgets.maxQuestionsPerRound',
+      config.designBudgets?.maxQuestionsPerRound ?? DEFAULT_DESIGN_BUDGETS.maxQuestionsPerRound,
+    ),
+    maxQuestions: positiveInteger(
+      'designBudgets.maxQuestions',
+      config.designBudgets?.maxQuestions ?? DEFAULT_DESIGN_BUDGETS.maxQuestions,
+    ),
+  }
+
   return deepFreeze({
     subagentProvider,
     maxSubagentDepth,
@@ -315,6 +332,7 @@ export function resolveDeploymentConfig(config: Config): ResolvedDeploymentConfi
     harnessRolePolicies: harnessPolicies,
     verificationProfiles,
     artifactBudgets,
+    designBudgets,
     gitCommand: nonEmpty('gitCommand', config.gitCommand ?? 'git'),
     gitCommandTimeoutMs: positiveInteger('gitCommandTimeoutMs', config.gitCommandTimeoutMs ?? 30_000),
     terminationGraceMs: positiveInteger('terminationGraceMs', config.terminationGraceMs ?? 2_000),
@@ -363,6 +381,7 @@ export function createEffectivePolicy(
       gitCommandTimeoutMs: deployment.gitCommandTimeoutMs,
       terminationGraceMs: deployment.terminationGraceMs,
     },
+    design: { schemaVersion: 1 as const, budgets: deployment.designBudgets },
   }
   const canonical = canonicalizeEvidence(unsigned)
   if (canonical.redacted) throw new Error('Effective Policy unexpectedly contained a sensitive value')
