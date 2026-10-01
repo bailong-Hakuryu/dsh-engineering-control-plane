@@ -93,6 +93,7 @@ describe('v0.2 release package', () => {
       '0.1.7-rc.1',
       '0.1.7-rc.2',
       '0.2.0-rc.1',
+      '0.2.0-rc.2',
     ].join(' || ')
     for (const name of [
       '@deepseek-ai/dsh-agent',

@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Admit DeepSeek Harness `0.2.0-rc.2`, npm `latest` since 2026-09-29, into
+  the exact peer disjunction. It ships the same Cordis graph as 0.2.0-rc.1,
+  and its matrix lanes failed only the fail-closed version admission.
 - Harden Design answer admission (ADR 0097): require the unchanged human
   message claimed from the Harness Inbox in the open turn, using its inbound
   insertion time rather than its later conversation projection. Reject queued
