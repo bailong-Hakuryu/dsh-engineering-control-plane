@@ -1,8 +1,8 @@
-import { Inbox } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SESSION_FORMAT_VERSION, Session, SessionId, type SessionHeader } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { deriveDecisionAuthority, parseDecisionMessage } from '../src/adapters/decision-authority.ts'
+import { FixtureInbox, sessionEvents } from './fixtures/inbox-splices.ts'
 import {
   createControlPlaneKernel,
   createInMemoryMissionStore,
@@ -104,8 +104,8 @@ function session(options: { readonly origin?: 'subagent' } = {}): Session {
   } as SessionHeader)
 }
 
-function inbox(target: Session): Inbox {
-  return new Inbox(target, { inserted: () => {}, discarded: () => {}, claimed: () => {} })
+function inbox(target: Session): FixtureInbox {
+  return new FixtureInbox(target)
 }
 
 function say(target: Session, text: string, source: { readonly kind: string } = { kind: 'user' }) {
@@ -114,7 +114,7 @@ function say(target: Session, text: string, source: { readonly kind: string } = 
     content: [{ type: 'text', text }],
     source: source as { kind: 'user' },
   }))
-  const turn = target.events.findLast(event => event.type === 'turn/start')!.data.turn
+  const turn = sessionEvents(target).findLast(event => event.type === 'turn/start')!.data.turn
   return target.append('user/message', pending.claim('next-step', turn)[0]!, { surfaceOp: 'append' })
 }
 
@@ -246,7 +246,7 @@ describe('Decision Authority from the current human message', () => {
     const message = pending.claim('next-turn', 1)[0]!
     root.append('user/message', message, { surfaceOp: 'append' })
     expect(deriveDecisionAuthority({
-      session: { id: String(root.id), header: root.header, snapshotEvents: () => root.events },
+      session: { id: String(root.id), header: root.header, snapshotEvents: () => sessionEvents(root) },
       snapshot,
       resolutions: [{ decisionId: 'D1', optionId: 'A' }],
     }).messageId).toBe(message.id)
@@ -445,8 +445,8 @@ describe('Decision Authority from the current human message', () => {
     pending.replace(message.id, { ...message, content: [{ type: 'text', text: 'D1=A' }] })
     root.append('turn/start', { turn: 1 })
     root.append('user/message', pending.claim('next-turn', 1)[0]!, { surfaceOp: 'append' })
-    const initial = root.events.find(event => event.type === 'agent/inbox/spliced' && event.data.inserted.length > 0)!
-    const events = root.events.map(event => event !== initial || event.type !== 'agent/inbox/spliced' ? event
+    const initial = sessionEvents(root).find(event => event.type === 'agent/inbox/spliced' && event.data.inserted.length > 0)!
+    const events = sessionEvents(root).map(event => event !== initial || event.type !== 'agent/inbox/spliced' ? event
       : { ...event, data: { ...event.data, inserted: event.data.inserted.map(item => ({ ...item, role: 'assistant' })) } })
     expect(() => deriveDecisionAuthority({
       session: { id: String(root.id), header: root.header, events },
@@ -461,7 +461,7 @@ describe('Decision Authority from the current human message', () => {
     say(root, 'D1=A')
     for (const type of ['agent/inbox/spliced', 'user/message']) {
       for (const time of [undefined, NaN, Infinity, -Infinity]) {
-        const events = root.events.map(event => event.type !== type ? event
+        const events = sessionEvents(root).map(event => event.type !== type ? event
           : time === undefined ? { type: event.type, data: event.data } : { ...event, time })
         expect(() => deriveDecisionAuthority({
           session: { id: String(root.id), header: root.header, events },
@@ -476,14 +476,14 @@ describe('Decision Authority from the current human message', () => {
     const root = session()
     root.append('turn/start', { turn: 1 })
     say(root, 'D1=A')
-    const insertion = root.events.find(event => event.type === 'agent/inbox/spliced' && event.data.inserted.length > 0)!
+    const insertion = sessionEvents(root).find(event => event.type === 'agent/inbox/spliced' && event.data.inserted.length > 0)!
     if (insertion.type !== 'agent/inbox/spliced') throw new Error('Fixture insertion is missing')
     for (const data of [
       { ...insertion.data, start: -1 },
       { ...insertion.data, removedCount: 99 },
       { ...insertion.data, inserted: [...insertion.data.inserted, ...insertion.data.inserted] },
     ]) {
-      const events = root.events.map(event => event === insertion ? { ...event, data } : event)
+      const events = sessionEvents(root).map(event => event === insertion ? { ...event, data } : event)
       expect(() => deriveDecisionAuthority({
         session: { id: String(root.id), header: root.header, events },
         snapshot, resolutions: [{ decisionId: 'D1', optionId: 'A' }],
@@ -496,10 +496,10 @@ describe('Decision Authority from the current human message', () => {
     const root = session()
     root.append('turn/start', { turn: 1 })
     const surface = say(root, 'D1=A')
-    const insertion = root.events.find(event => event.type === 'agent/inbox/spliced' && event.data.inserted.length > 0)!
-    const claim = root.events.find(event => event.type === 'agent/inbox/spliced' && event.data.inserted.length === 0)!
+    const insertion = sessionEvents(root).find(event => event.type === 'agent/inbox/spliced' && event.data.inserted.length > 0)!
+    const claim = sessionEvents(root).find(event => event.type === 'agent/inbox/spliced' && event.data.inserted.length === 0)!
     for (const time of [undefined, NaN, Infinity, insertion.time - 1, surface.time + 1]) {
-      const events = root.events.map(event => event !== claim ? event
+      const events = sessionEvents(root).map(event => event !== claim ? event
         : time === undefined ? { type: event.type, data: event.data } : { ...event, time })
       expect(() => deriveDecisionAuthority({
         session: { id: String(root.id), header: root.header, events },

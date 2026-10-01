@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { Context } from '@deepseek-ai/cordis'
-import { Inbox, type Agent } from '@deepseek-ai/dsh-agent'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SESSION_FORMAT_VERSION, Session, SessionId, type SessionHeader } from '@deepseek-ai/dsh-session'
 import SubagentRuntime, { type SubagentProvider } from '@deepseek-ai/dsh-subagent'
@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import EngineeringControlPlane from '../src/index.ts'
 import type { Config } from '../src/config.ts'
 import type { MissionSnapshot } from '../src/kernel/index.ts'
+import { FixtureInbox } from './fixtures/inbox-splices.ts'
 
 const run = promisify(execFile)
 const temporaryRoots: string[] = []
@@ -129,7 +130,7 @@ async function userTurn(session: Session, turn: number, text: string): Promise<v
   // A reply must arrive strictly after the latest durable Frontier revision.
   await new Promise<void>(resolve => setTimeout(resolve, 2))
   if (turn > 1) session.append('turn/end', { turn: turn - 1, reason: { kind: 'completed' } })
-  const inbox = new Inbox(session, { inserted: () => {}, discarded: () => {}, claimed: () => {} })
+  const inbox = new FixtureInbox(session)
   inbox.append('next-turn', createUserMessage({
     content: [{ type: 'text', text }], source: { kind: 'user' },
   }))
