@@ -157,6 +157,19 @@ describe('Effective Policy', () => {
     }
   })
 
+  it('accepts Design Budget Product Ceilings and rejects a deployment above any ceiling', () => {
+    const ceilings = { maxRounds: 64, maxQuestionsPerRound: 32, maxQuestions: 512 }
+    const policy = createEffectivePolicy(resolveDeploymentConfig({ ...config(), designBudgets: ceilings }), 'fixture')
+    expect(policy.design?.budgets).toEqual(ceilings)
+
+    for (const name of ['maxRounds', 'maxQuestionsPerRound', 'maxQuestions'] as const) {
+      expect(() => resolveDeploymentConfig({
+        ...config(),
+        designBudgets: { ...ceilings, [name]: ceilings[name] + 1 },
+      })).toThrow(`designBudgets.${name} exceeds Product Ceiling ${ceilings[name]}`)
+    }
+  })
+
   it('rejects embedded credential-shaped command arguments before a Mission can start', () => {
     const invalid = config()
     const functional = invalid.verificationProfiles[0]!.categories.functional

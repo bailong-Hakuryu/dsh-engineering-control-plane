@@ -203,11 +203,39 @@ describe('Mission tool card view models', () => {
       ['修订', '7'],
       ['分支', 'mission/readme @ 01234567'],
       ['角色', '规划 · 设计 · 已完成'],
-      ['D1', 'Remove the postinstall script? · A. Remove it · B. Keep it · 推荐 A'],
+      ['D1', 'Remove the postinstall script? · A. Remove it · B. Keep it · Installs fail. · 推荐 A · It runs a deleted file.'],
       ['回复方式', '在对话中回复 D1=A，或回复“全部接受”采用全部推荐答案'],
       ['已决定', 'D2=B'],
       ['可执行操作', '查看状态 · 回答设计问题 · 取消'],
     ])
+  })
+
+  it('renders all questions and their consequences and recommendation rationales above 32 questions', () => {
+    const frontier = Array.from({ length: 33 }, (_, index) => ({
+      decisionId: `D${index + 1}`,
+      kind: 'user_decision',
+      category: 'scope',
+      question: `Question ${index + 1}?`,
+      options: [
+        { optionId: 'A', label: `Keep ${index + 1}`, consequence: `Preserve ${index + 1}.` },
+        { optionId: 'B', label: `Change ${index + 1}`, consequence: `Remove ${index + 1}.` },
+      ],
+      recommendedOptionId: 'A',
+      recommendationRationale: `Keep the requested behavior ${index + 1}.`,
+    }))
+    const model = missionToolCard('mission_status', settled('mission_status', { missionId: MISSION_ID }, status({
+      design: { closed: false, frontier, resolved: [], resolvedTruncated: false },
+      legalNextActions: ['mission_status', 'mission_decide', 'mission_cancel'],
+    })))
+    const questions = fieldTexts(model).filter(([name]) => /^D\d+$/u.test(name!))
+
+    expect(questions).toEqual(frontier.map(question => [
+      question.decisionId,
+      `${question.question} · A. ${question.options[0]!.label} · ${question.options[0]!.consequence}`
+      + ` · B. ${question.options[1]!.label} · ${question.options[1]!.consequence}`
+      + ` · 推荐 A · ${question.recommendationRationale}`,
+    ]))
+    expect(fieldTexts(model).find(([name]) => name === '回复方式')?.[1]).toContain('D33=A')
   })
 
   it('localizes the Design Closure question and every design block reason', () => {
@@ -231,7 +259,11 @@ describe('Mission tool card view models', () => {
         resolvedTruncated: false,
       },
     })))
-    expect(fieldTexts(closure)).toContainEqual(['D3', '确认设计收口 · A. 确认设计并进入规划 · B. 重新审视：再做一轮设计 · 推荐 A'])
+    expect(fieldTexts(closure)).toContainEqual([
+      'D3',
+      '确认设计收口 · Confirm D1, D2 as the binding design of this Mission and continue to planning?'
+      + ' · A. 确认设计并进入规划 · Confirm · B. 重新审视：再做一轮设计 · Revisit · 推荐 A · Complete.',
+    ])
 
     for (const [code, chip] of [
       ['design_budget_exhausted', '设计预算已用尽:danger'],

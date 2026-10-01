@@ -383,7 +383,6 @@ const MAX_STATUS_ROLE_RUNS = 64
 const MAX_STATUS_EVIDENCE = 128
 const MAX_STATUS_ASSURANCE_RESULTS = 64
 const MAX_STATUS_TEXT = 4_096
-const MAX_STATUS_FRONTIER = 32
 const MAX_STATUS_RESOLVED = 32
 
 function requireAgent(exec: ToolRunContext, toolName: string): Agent {
@@ -462,7 +461,8 @@ function legalNextActions(snapshot: MissionSnapshot): StatusValue['legalNextActi
 function designValue(snapshot: MissionSnapshot): StatusValue['design'] {
   const ledger = snapshot.designLedger
   if (protocolVersionOf(snapshot) !== 2 || ledger === undefined) return null
-  const frontier = designFrontier(snapshot).slice(0, MAX_STATUS_FRONTIER)
+  // Existing Missions retain their frozen budgets, including Frontiers above new deployment ceilings.
+  const frontier = designFrontier(snapshot)
   const questions = new Map(ledger.decisions.map(decision => [decision.decisionId, decision]))
   const resolutions = ledger.resolutions.slice(-MAX_STATUS_RESOLVED)
   const example = frontier.map(decision => `${decision.decisionId}=${decision.recommendedOptionId}`).join(' ')
@@ -472,14 +472,14 @@ function designValue(snapshot: MissionSnapshot): StatusValue['design'] {
       decisionId: decision.decisionId,
       kind: decision.kind,
       category: decision.category,
-      question: boundedText(decision.question),
+      question: decision.question,
       options: decision.options.map(option => ({
         optionId: option.optionId,
-        label: boundedText(option.label),
-        ...option.consequence === undefined ? {} : { consequence: boundedText(option.consequence) },
+        label: option.label,
+        ...option.consequence === undefined ? {} : { consequence: option.consequence },
       })),
       recommendedOptionId: decision.recommendedOptionId,
-      recommendationRationale: boundedText(decision.recommendationRationale),
+      recommendationRationale: decision.recommendationRationale,
     })),
     ...frontier.length === 0
       ? {}
@@ -491,9 +491,9 @@ function designValue(snapshot: MissionSnapshot): StatusValue['design'] {
       const question = questions.get(resolution.decisionId)
       return {
         decisionId: resolution.decisionId,
-        question: boundedText(question?.question ?? ''),
+        question: question?.question ?? '',
         optionId: resolution.optionId,
-        label: boundedText(question?.options.find(option => option.optionId === resolution.optionId)?.label ?? ''),
+        label: question?.options.find(option => option.optionId === resolution.optionId)?.label ?? '',
         acceptedRecommendation: resolution.acceptedRecommendation,
       }
     }),

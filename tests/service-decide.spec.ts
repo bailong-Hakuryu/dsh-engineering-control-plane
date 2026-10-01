@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import { Inbox, type Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SESSION_FORMAT_VERSION, Session, SessionId, type SessionHeader } from '@deepseek-ai/dsh-session'
 import SubagentRuntime, { type SubagentProvider } from '@deepseek-ai/dsh-subagent'
@@ -125,13 +125,16 @@ function rootSession(cwd: string): Session {
   } as SessionHeader)
 }
 
-function userTurn(session: Session, turn: number, text: string): void {
+async function userTurn(session: Session, turn: number, text: string): Promise<void> {
+  // A reply must arrive strictly after the latest durable Frontier revision.
+  await new Promise<void>(resolve => setTimeout(resolve, 2))
   if (turn > 1) session.append('turn/end', { turn: turn - 1, reason: { kind: 'completed' } })
+  const inbox = new Inbox(session, { inserted: () => {}, discarded: () => {}, claimed: () => {} })
+  inbox.append('next-turn', createUserMessage({
+    content: [{ type: 'text', text }], source: { kind: 'user' },
+  }))
   session.append('turn/start', { turn })
-  session.append('user/message', createUserMessage({
-    content: [{ type: 'text', text }],
-    source: { kind: 'user' },
-  }), { surfaceOp: 'append' })
+  session.append('user/message', inbox.claim('next-turn', turn)[0]!, { surfaceOp: 'append' })
 }
 
 async function waitFor(
@@ -178,7 +181,7 @@ describe('EngineeringControlPlane.decide', () => {
         expectedRevision: waiting.revision,
         resolutions: [{ decisionId: 'D1', optionId: 'A' }],
       }, signal)).rejects.toMatchObject({ code: 'decision_authority_denied' })
-      userTurn(session, 1, 'D1=B')
+      await userTurn(session, 1, 'D1=B')
       await expect(service.decide(agent, {
         missionId: started.missionId,
         expectedRevision: waiting.revision,
@@ -186,7 +189,7 @@ describe('EngineeringControlPlane.decide', () => {
       }, signal)).rejects.toMatchObject({ code: 'decision_authority_denied' })
       expect((await service.status(agent, started.missionId, signal)).revision).toBe(waiting.revision)
 
-      userTurn(session, 2, 'D1=A')
+      await userTurn(session, 2, 'D1=A')
       const decided = await service.decide(agent, {
         missionId: started.missionId,
         expectedRevision: waiting.revision,
@@ -196,7 +199,7 @@ describe('EngineeringControlPlane.decide', () => {
 
       const closure = await waitFor(service, agent, started.missionId, current => current.status === 'BLOCKED')
       expect(closure.designLedger?.decisions.at(-1)).toMatchObject({ decisionId: 'D2', kind: 'design_closure' })
-      userTurn(session, 3, '全部接受')
+      await userTurn(session, 3, '全部接受')
       await service.decide(agent, {
         missionId: started.missionId,
         expectedRevision: closure.revision,

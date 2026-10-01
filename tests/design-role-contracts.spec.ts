@@ -121,6 +121,16 @@ describe('Design Protocol Role contracts', () => {
       .toThrow()
   })
 
+  it('refuses Design Closure when a complete review still carries a blocking finding', () => {
+    expect(() => validateContractOutput('design-review', {
+      schemaVersion: 1,
+      outcome: 'complete',
+      summary: 'Claims completeness despite unresolved scope.',
+      decisions: [],
+      findings: [{ code: 'scope_unresolved', severity: 'blocking' }],
+    })).toThrow('complete must not carry blocking design findings')
+  })
+
   it('publishes strict schemas with no approval field for every design contract', () => {
     for (const contract of ['planner-design', 'design-review', 'planner-v2'] as const) {
       const schema = ROLE_CONTRACT_SCHEMAS[contract] as {

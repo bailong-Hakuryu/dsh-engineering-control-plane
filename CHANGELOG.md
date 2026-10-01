@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Harden Design answer admission (ADR 0097): require the unchanged human
+  message claimed from the Harness Inbox in the open turn, using its inbound
+  insertion time rather than its later conversation projection. Reject queued
+  stale answers after partial resolution, canceled or altered messages, direct
+  injection, and historical message replay.
+- Return the whole frozen Design Frontier and show option consequences and
+  recommendation rationales in Mission cards. New deployments reject Design
+  Budgets above 64 rounds, 32 questions per round, and 512 User Decisions.
+- Refuse a design-completeness review that claims `complete` while reporting
+  a blocking finding, leaving the Mission blocked before planning.
 - **Design Protocol (ADR 0096):** new Missions record Protocol Version 2. Before
   planning, a read-only Planner design pass asks the user structured questions
   with options and a recommendation. An independent design-completeness review

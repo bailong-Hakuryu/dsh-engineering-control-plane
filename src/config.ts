@@ -154,6 +154,13 @@ export const DEFAULT_DESIGN_BUDGETS: EffectiveDesignBudgets = {
   maxQuestions: 12,
 }
 
+/** New deployments stay within Product Ceilings without changing frozen Mission policy (ADR 0097). */
+export const DESIGN_BUDGET_CEILINGS: EffectiveDesignBudgets = Object.freeze({
+  maxRounds: 64,
+  maxQuestionsPerRound: 32,
+  maxQuestions: 512,
+})
+
 export const DEFAULT_ARTIFACT_BUDGETS: EffectiveArtifactBudgets = {
   maxRecordBytes: 16 * 1024 * 1024,
   maxStdoutBytes: 4 * 1024 * 1024,

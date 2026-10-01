@@ -429,11 +429,15 @@ export function validateContractOutput(contract: RoleContract, candidate: unknow
   if (value.outcome !== 'complete' && value.outcome !== 'needs_decision') throw new Error('design-review outcome is invalid')
   const drafts = designDrafts(value.decisions, [])
   requireDecisionsMatchOutcome(value.outcome === 'needs_decision', drafts.decisions.length, 'complete')
+  const reviewFindings = findings(value.findings)
+  if (value.outcome === 'complete' && reviewFindings.some(finding => finding.severity === 'blocking')) {
+    throw new Error('complete must not carry blocking design findings')
+  }
   return {
     schemaVersion: 1,
     outcome: value.outcome,
     summary: nonemptyString(value.summary, 'summary'),
     decisions: drafts.decisions,
-    findings: findings(value.findings),
+    findings: reviewFindings,
   }
 }

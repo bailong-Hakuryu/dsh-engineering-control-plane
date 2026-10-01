@@ -292,13 +292,20 @@ function status({ state, args, output }: ToolCallFacts): Body {
   }
 }
 
-/** One option as `A. label`; Design Closure options use the localized wording. */
+/** One option as `A. label`, preserving the original beside localized Design Closure wording. */
 function optionLabel(option: Json, closure: boolean): CardLabel[] {
   const id = text(option['optionId'])
   if (id === undefined) return []
   const closureKey = id === 'A' ? 'design.closure.confirm' : id === 'B' ? 'design.closure.revisit' : undefined
-  const name = closure && closureKey !== undefined ? msg(closureKey) : literal(text(option['label']) ?? '')
-  return [{ join: [literal(`${id}.`), name], separator: ' ' }]
+  const original = text(option['label'])
+  const localized = closure && closureKey !== undefined
+  const name = localized ? msg(closureKey) : literal(original ?? '')
+  const consequence = text(option['consequence'])
+  return [
+    { join: [literal(`${id}.`), name], separator: ' ' },
+    ...!localized || original === undefined ? [] : [literal(original)],
+    ...consequence === undefined ? [] : [literal(consequence)],
+  ]
 }
 
 /** Every open question with its options and recommendation, how to reply, and what is decided. */
@@ -309,6 +316,7 @@ function designFields(design: Json): CardField[] {
     if (id === undefined || question === undefined) return []
     const closure = decision['kind'] === 'design_closure'
     const recommended = text(decision['recommendedOptionId'])
+    const rationale = text(decision['recommendationRationale'])
     return [{
       id,
       recommended,
@@ -316,9 +324,10 @@ function designFields(design: Json): CardField[] {
         label: literal(id),
         value: {
           join: [
-            closure ? msg('design.closure') : literal(question),
+            ...closure ? [msg('design.closure'), literal(question)] : [literal(question)],
             ...list(decision['options']).map(record).flatMap(option => optionLabel(option, closure)),
             ...recommended === undefined ? [] : [msg('design.recommended', { option: recommended })],
+            ...rationale === undefined ? [] : [literal(rationale)],
           ],
         },
       },

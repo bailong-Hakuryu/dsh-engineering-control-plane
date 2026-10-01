@@ -1,6 +1,7 @@
+import { Inbox } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SESSION_FORMAT_VERSION, Session, SessionId, type SessionHeader } from '@deepseek-ai/dsh-session'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { deriveDecisionAuthority, parseDecisionMessage } from '../src/adapters/decision-authority.ts'
 import {
   createControlPlaneKernel,
@@ -103,12 +104,21 @@ function session(options: { readonly origin?: 'subagent' } = {}): Session {
   } as SessionHeader)
 }
 
+function inbox(target: Session): Inbox {
+  return new Inbox(target, { inserted: () => {}, discarded: () => {}, claimed: () => {} })
+}
+
 function say(target: Session, text: string, source: { readonly kind: string } = { kind: 'user' }) {
-  return target.append('user/message', createUserMessage({
+  const pending = inbox(target)
+  pending.append('next-step', createUserMessage({
     content: [{ type: 'text', text }],
     source: source as { kind: 'user' },
-  }), { surfaceOp: 'append' })
+  }))
+  const turn = target.events.findLast(event => event.type === 'turn/start')!.data.turn
+  return target.append('user/message', pending.claim('next-step', turn)[0]!, { surfaceOp: 'append' })
 }
+
+afterEach(() => vi.restoreAllMocks())
 
 describe('Decision Authority from the current human message', () => {
   it('binds a mapping to the exact human message, turn, Mission revision and Frontier', async () => {
@@ -222,7 +232,280 @@ describe('Decision Authority from the current human message', () => {
       session: root,
       snapshot,
       resolutions: [{ decisionId: 'D1', optionId: 'A' }, { decisionId: 'D2', optionId: 'B' }],
-    })).toThrow(/written before the current questions were asked/u)
+    })).toThrow(/arrived before the current Design Frontier revision/u)
+  })
+
+  it('accepts a queued turn and the snapshotEvents Session shape', async () => {
+    const snapshot = await waitingSnapshot()
+    const root = session()
+    const pending = inbox(root)
+    pending.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'D1=A' }], source: { kind: 'user' },
+    }))
+    root.append('turn/start', { turn: 1 })
+    const message = pending.claim('next-turn', 1)[0]!
+    root.append('user/message', message, { surfaceOp: 'append' })
+    expect(deriveDecisionAuthority({
+      session: { id: String(root.id), header: root.header, snapshotEvents: () => root.events },
+      snapshot,
+      resolutions: [{ decisionId: 'D1', optionId: 'A' }],
+    }).messageId).toBe(message.id)
+  })
+
+  it('rejects input queued before the questions even when its surface append is later', async () => {
+    const asked = Date.parse('2026-10-01T00:00:00.000Z')
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(asked - 1)
+    const snapshot = await waitingSnapshot(new Date(asked).toISOString())
+    const root = session()
+    const pending = inbox(root)
+    pending.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'accept all' }], source: { kind: 'user' },
+    }))
+    clock.mockReturnValue(asked + 1)
+    root.append('turn/start', { turn: 1 })
+    root.append('user/message', pending.claim('next-turn', 1)[0]!, { surfaceOp: 'append' })
+    expect(() => deriveDecisionAuthority({
+      session: root, snapshot,
+      resolutions: [{ decisionId: 'D1', optionId: 'A' }, { decisionId: 'D2', optionId: 'B' }],
+    })).toThrow(/arrived before the current Design Frontier revision/u)
+  })
+
+  it('rejects an old queued answer after a partial resolution changes the Frontier', async () => {
+    const now = Date.parse('2026-10-01T00:00:00.000Z')
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    const snapshot = await waitingSnapshot(new Date(now - 1).toISOString())
+    const first = session()
+    first.append('turn/start', { turn: 1 })
+    say(first, 'D1=A')
+    const authority = deriveDecisionAuthority({
+      session: first, snapshot, resolutions: [{ decisionId: 'D1', optionId: 'A' }],
+    })
+    const root = session()
+    const pending = inbox(root)
+    pending.append('next-turn', createUserMessage({
+      content: [{ type: 'text', text: 'accept all' }], source: { kind: 'user' },
+    }))
+    const changed = {
+      ...snapshot, revision: snapshot.revision + 1, updatedAt: new Date(now + 1).toISOString(),
+      designLedger: {
+        ...snapshot.designLedger!,
+        resolutions: [{ decisionId: 'D1', optionId: 'A', acceptedRecommendation: true,
+          resolvedAt: new Date(now + 1).toISOString(), authority }],
+      },
+    }
+    clock.mockReturnValue(now + 2)
+    root.append('turn/start', { turn: 2 })
+    root.append('user/message', pending.claim('next-turn', 2)[0]!, { surfaceOp: 'append' })
+    expect(() => deriveDecisionAuthority({
+      session: root, snapshot: changed, resolutions: [{ decisionId: 'D2', optionId: 'B' }],
+    })).toThrow(/arrived before the current Design Frontier revision/u)
+  })
+
+  it('does not refresh an old answer by canceling and moving it to another queue', async () => {
+    const base = Date.parse('2026-10-01T00:00:00.000Z')
+    const clock = vi.spyOn(Date, 'now')
+    for (const boundary of ['questions', 'partial'] as const) {
+      const before = await waitingSnapshot(new Date(base + (boundary === 'questions' ? 200 : 0)).toISOString())
+      clock.mockReturnValue(base + 100)
+      const root = session()
+      const pending = inbox(root)
+      const answer = createUserMessage({ content: [{ type: 'text', text: 'accept all' }], source: { kind: 'user' } })
+      pending.append('next-turn', answer)
+      let snapshot = before
+      if (boundary === 'partial') {
+        clock.mockReturnValue(base + 150)
+        const first = session()
+        first.append('turn/start', { turn: 1 })
+        say(first, 'D1=A')
+        const authority = deriveDecisionAuthority({
+          session: first, snapshot: before, resolutions: [{ decisionId: 'D1', optionId: 'A' }],
+        })
+        snapshot = { ...before, revision: before.revision + 1, updatedAt: new Date(base + 200).toISOString(),
+          designLedger: { ...before.designLedger!, resolutions: [{ decisionId: 'D1', optionId: 'A',
+            acceptedRecommendation: true, resolvedAt: new Date(base + 200).toISOString(), authority }] } }
+      }
+      clock.mockReturnValue(base + 301)
+      pending.remove(answer.id)
+      clock.mockReturnValue(base + 302)
+      pending.append('next-step', answer)
+      clock.mockReturnValue(base + 303)
+      root.append('turn/start', { turn: 1 })
+      const claimed = pending.claim('next-step', 1)[0]!
+      clock.mockReturnValue(base + 304)
+      root.append('user/message', claimed, { surfaceOp: 'append' })
+      expect(() => deriveDecisionAuthority({
+        session: root, snapshot,
+        resolutions: boundary === 'partial' ? [{ decisionId: 'D2', optionId: 'B' }]
+          : [{ decisionId: 'D1', optionId: 'A' }, { decisionId: 'D2', optionId: 'B' }],
+      })).toThrow(/arrived before the current Design Frontier revision/u)
+    }
+  })
+
+  it('does not refresh an old answer by changing only message metadata', async () => {
+    const base = Date.parse('2026-10-01T00:00:00.000Z')
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(base + 100)
+    const snapshot = await waitingSnapshot(new Date(base + 200).toISOString())
+    const root = session()
+    const pending = inbox(root)
+    const answer = createUserMessage({ content: [{ type: 'text', text: 'D1=A' }], source: { kind: 'user' } })
+    pending.append('next-turn', answer)
+    clock.mockReturnValue(base + 300)
+    pending.remove(answer.id)
+    const moved = { ...answer, metadata: { queueMove: true } }
+    pending.append('next-step', moved)
+    root.append('turn/start', { turn: 1 })
+    root.append('user/message', pending.claim('next-step', 1)[0]!, { surfaceOp: 'append' })
+    expect(() => deriveDecisionAuthority({
+      session: root, snapshot, resolutions: [{ decisionId: 'D1', optionId: 'A' }],
+    })).toThrow(/arrived before the current Design Frontier revision/u)
+  })
+
+  it('rejects missing claims, canceled input, and pre-step content or source rewrites', async () => {
+    const snapshot = await waitingSnapshot()
+    const resolutions = [{ decisionId: 'D1', optionId: 'A' }]
+    for (const variant of ['direct', 'canceled', 'content', 'source', 'unclaimed'] as const) {
+      const root = session()
+      const pending = inbox(root)
+      const message = createUserMessage({
+        content: [{ type: 'text', text: variant === 'content' ? 'D1=B' : 'D1=A' }],
+        source: variant === 'source' ? { kind: 'dsh-engineering-control-plane' } : { kind: 'user' },
+      })
+      if (variant !== 'direct') pending.append('next-turn', message)
+      root.append('turn/start', { turn: 1 })
+      if (variant === 'canceled') pending.remove(message.id)
+      else if (variant !== 'direct' && variant !== 'unclaimed') pending.claim('next-turn', 1)
+      root.append('user/message', {
+        ...message, content: [{ type: 'text', text: 'D1=A' }], source: { kind: 'user' },
+      }, { surfaceOp: 'append' })
+      expect(() => deriveDecisionAuthority({ session: root, snapshot, resolutions }))
+        .toThrow(expect.objectContaining({ code: 'decision_authority_denied' }))
+    }
+  })
+
+  it('rejects a historical message reinserted and claimed in a new turn', async () => {
+    const snapshot = await waitingSnapshot()
+    const root = session()
+    root.append('turn/start', { turn: 1 })
+    const event = say(root, 'D1=A')
+    root.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    const pending = inbox(root)
+    pending.append('next-turn', event.data)
+    root.append('turn/start', { turn: 2 })
+    root.append('user/message', pending.claim('next-turn', 2)[0]!, { surfaceOp: 'append' })
+    expect(() => deriveDecisionAuthority({
+      session: root, snapshot, resolutions: [{ decisionId: 'D1', optionId: 'A' }],
+    })).toThrow(expect.objectContaining({ code: 'decision_authority_denied' }))
+  })
+
+  it('allows a pending user edit and move only with the exact newly claimed message', async () => {
+    const base = Date.parse('2026-10-01T00:00:00.000Z')
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(base + 100)
+    const snapshot = await waitingSnapshot(new Date(base + 200).toISOString())
+    const root = session()
+    const pending = inbox(root)
+    const initial = createUserMessage({ content: [{ type: 'text', text: 'D1=B' }], source: { kind: 'user' } })
+    pending.append('next-turn', initial)
+    const edited = { ...initial, content: [{ type: 'text' as const, text: 'D1=A' }] }
+    clock.mockReturnValue(base + 300)
+    pending.replace(initial.id, edited)
+    clock.mockReturnValue(base + 301)
+    pending.remove(initial.id)
+    clock.mockReturnValue(base + 302)
+    pending.append('next-step', edited)
+    clock.mockReturnValue(base + 303)
+    root.append('turn/start', { turn: 1 })
+    root.append('user/message', pending.claim('next-step', 1)[0]!, { surfaceOp: 'append' })
+    expect(deriveDecisionAuthority({
+      session: root, snapshot, resolutions: [{ decisionId: 'D1', optionId: 'A' }],
+    }).messageId).toBe(initial.id)
+  })
+
+  it('rejects a queued plugin message promoted to a user source under the same identity', async () => {
+    const snapshot = await waitingSnapshot()
+    const root = session()
+    const pending = inbox(root)
+    const injected = createUserMessage({
+      content: [{ type: 'text', text: 'D1=A' }], source: { kind: 'dsh-engineering-control-plane' },
+    })
+    pending.append('next-turn', injected)
+    pending.replace(injected.id, { ...injected, source: { kind: 'user' } })
+    root.append('turn/start', { turn: 1 })
+    root.append('user/message', pending.claim('next-turn', 1)[0]!, { surfaceOp: 'append' })
+    expect(() => deriveDecisionAuthority({
+      session: root, snapshot, resolutions: [{ decisionId: 'D1', optionId: 'A' }],
+    })).toThrow(/cannot change its role or source/u)
+  })
+
+  it('rejects an Inbox identity whose role is promoted between recorded versions', async () => {
+    const snapshot = await waitingSnapshot()
+    const root = session()
+    const pending = inbox(root)
+    const message = createUserMessage({ content: [{ type: 'text', text: 'D1=B' }], source: { kind: 'user' } })
+    pending.append('next-turn', message)
+    pending.replace(message.id, { ...message, content: [{ type: 'text', text: 'D1=A' }] })
+    root.append('turn/start', { turn: 1 })
+    root.append('user/message', pending.claim('next-turn', 1)[0]!, { surfaceOp: 'append' })
+    const initial = root.events.find(event => event.type === 'agent/inbox/spliced' && event.data.inserted.length > 0)!
+    const events = root.events.map(event => event !== initial || event.type !== 'agent/inbox/spliced' ? event
+      : { ...event, data: { ...event.data, inserted: event.data.inserted.map(item => ({ ...item, role: 'assistant' })) } })
+    expect(() => deriveDecisionAuthority({
+      session: { id: String(root.id), header: root.header, events },
+      snapshot, resolutions: [{ decisionId: 'D1', optionId: 'A' }],
+    })).toThrow(/cannot change its role or source/u)
+  })
+
+  it('fails closed on missing or non-finite arrival and surface timestamps', async () => {
+    const snapshot = await waitingSnapshot()
+    const root = session()
+    root.append('turn/start', { turn: 1 })
+    say(root, 'D1=A')
+    for (const type of ['agent/inbox/spliced', 'user/message']) {
+      for (const time of [undefined, NaN, Infinity, -Infinity]) {
+        const events = root.events.map(event => event.type !== type ? event
+          : time === undefined ? { type: event.type, data: event.data } : { ...event, time })
+        expect(() => deriveDecisionAuthority({
+          session: { id: String(root.id), header: root.header, events },
+          snapshot, resolutions: [{ decisionId: 'D1', optionId: 'A' }],
+        })).toThrow(expect.objectContaining({ code: 'decision_authority_denied' }))
+      }
+    }
+  })
+
+  it('fails closed on invalid Inbox splice coordinates and duplicate pending identities', async () => {
+    const snapshot = await waitingSnapshot()
+    const root = session()
+    root.append('turn/start', { turn: 1 })
+    say(root, 'D1=A')
+    const insertion = root.events.find(event => event.type === 'agent/inbox/spliced' && event.data.inserted.length > 0)!
+    if (insertion.type !== 'agent/inbox/spliced') throw new Error('Fixture insertion is missing')
+    for (const data of [
+      { ...insertion.data, start: -1 },
+      { ...insertion.data, removedCount: 99 },
+      { ...insertion.data, inserted: [...insertion.data.inserted, ...insertion.data.inserted] },
+    ]) {
+      const events = root.events.map(event => event === insertion ? { ...event, data } : event)
+      expect(() => deriveDecisionAuthority({
+        session: { id: String(root.id), header: root.header, events },
+        snapshot, resolutions: [{ decisionId: 'D1', optionId: 'A' }],
+      })).toThrow(expect.objectContaining({ code: 'decision_authority_denied' }))
+    }
+  })
+
+  it('fails closed on missing, non-finite, or out-of-order current claim timestamps', async () => {
+    const snapshot = await waitingSnapshot()
+    const root = session()
+    root.append('turn/start', { turn: 1 })
+    const surface = say(root, 'D1=A')
+    const insertion = root.events.find(event => event.type === 'agent/inbox/spliced' && event.data.inserted.length > 0)!
+    const claim = root.events.find(event => event.type === 'agent/inbox/spliced' && event.data.inserted.length === 0)!
+    for (const time of [undefined, NaN, Infinity, insertion.time - 1, surface.time + 1]) {
+      const events = root.events.map(event => event !== claim ? event
+        : time === undefined ? { type: event.type, data: event.data } : { ...event, time })
+      expect(() => deriveDecisionAuthority({
+        session: { id: String(root.id), header: root.header, events },
+        snapshot, resolutions: [{ decisionId: 'D1', optionId: 'A' }],
+      })).toThrow(expect.objectContaining({ code: 'decision_authority_denied' }))
+    }
   })
 
   it('uses the latest human message of the open turn', async () => {

@@ -29,6 +29,7 @@ interface SessionEventLike {
 interface HumanMessage {
   readonly message: Record<string, unknown>
   readonly time: number | undefined
+  readonly eventIndex: number
 }
 
 /**
@@ -109,8 +110,7 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 
 /** The open turn number and the human-authored messages it has claimed so far. */
-function openTurn(session: DecisionSession): { readonly turn: number; readonly messages: readonly HumanMessage[] } | undefined {
-  const events = sessionEvents(session)
+function openTurn(events: readonly SessionEventLike[]): { readonly turn: number; readonly messages: readonly HumanMessage[] } | undefined {
   const messages: HumanMessage[] = []
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index]!
@@ -122,10 +122,124 @@ function openTurn(session: DecisionSession): { readonly turn: number; readonly m
     if (event.type !== 'user/message') continue
     const message = record(event.data)
     if (message?.role === 'user' && record(message.source)?.kind === 'user' && typeof message.id === 'string') {
-      messages.push({ message, time: event.time })
+      messages.push({ message, time: event.time, eventIndex: index })
     }
   }
   return undefined
+}
+
+interface PendingMessage {
+  readonly message: Record<string, unknown>
+  readonly time: number | undefined
+}
+
+interface ClaimedMessage extends PendingMessage {
+  readonly claimTime: number | undefined
+}
+
+interface InboxMessageHistory {
+  readonly provenance: string
+  readonly versions: Map<string, number | undefined>
+}
+
+/** Compare the complete immutable message while ignoring JSON object-key order. */
+function canonicalMessage(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalMessage).join(',')}]`
+  if (typeof value === 'object' && value !== null) {
+    return `{${Object.entries(value)
+      .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+      .map(([key, item]) => `${JSON.stringify(key)}:${canonicalMessage(item)}`).join(',')}}`
+  }
+  return JSON.stringify(value)
+}
+
+/**
+ * Prove that the surface message is the unchanged input claimed by this turn.
+ * All admitted Harness versions record insertion, replacement, cancellation,
+ * and claim with `agent/inbox/spliced`. Its insertion time is the input's
+ * arrival time; `user/message.time` is only the later model-surface append.
+ */
+function claimedArrival(
+  events: readonly SessionEventLike[],
+  latest: HumanMessage,
+  snapshot: MissionSnapshot,
+): number {
+  const queues: Record<'next-turn' | 'next-step', PendingMessage[]> = { 'next-turn': [], 'next-step': [] }
+  const claimed = new Map<string, ClaimedMessage>()
+  const arrivals = new Map<string, InboxMessageHistory>()
+  const surfaced = new Set<string>()
+  let turnOpen = false
+  for (let index = 0; index <= latest.eventIndex; index += 1) {
+    const event = events[index]!
+    if (event.type === 'turn/start' || event.type === 'turn/end') {
+      turnOpen = event.type === 'turn/start'
+      claimed.clear()
+      continue
+    }
+    if (event.type === 'agent/inbox/spliced') {
+      const splice = record(event.data)
+      const target = splice?.target
+      if (splice === undefined || (target !== 'next-turn' && target !== 'next-step')) {
+        throw deny(snapshot, 'Decision Message has an invalid Inbox provenance')
+      }
+      const queue = queues[target]
+      const start = splice.start
+      const removedCount = splice.removedCount ?? 0
+      const inserted = splice.inserted
+      if (
+        typeof start !== 'number' || !Number.isSafeInteger(start) || start < 0 || start > queue.length
+        || typeof removedCount !== 'number' || !Number.isSafeInteger(removedCount) || removedCount < 0
+        || start + removedCount > queue.length || !Array.isArray(inserted)
+        || (splice.outcome !== undefined && splice.outcome !== 'canceled')
+      ) throw deny(snapshot, 'Decision Message has an invalid Inbox provenance')
+      const additions = inserted.map(value => {
+        const message = record(value)
+        if (message === undefined || typeof message.id !== 'string' || message.id.length === 0) {
+          throw deny(snapshot, 'Decision Message has an invalid Inbox identity')
+        }
+        const provenance = canonicalMessage({ role: message.role, source: message.source })
+        const prior = arrivals.get(message.id)
+        if (prior !== undefined && prior.provenance !== provenance) {
+          throw deny(snapshot, 'An Inbox message identity cannot change its role or source')
+        }
+        const history = prior ?? { provenance, versions: new Map<string, number | undefined>() }
+        const version = canonicalMessage(message.content)
+        // Queue movement is not new user input. Preserve the first arrival of
+        // each content version; metadata changes cannot refresh old answers.
+        if (!history.versions.has(version)) history.versions.set(version, event.time)
+        arrivals.set(message.id, history)
+        return { message, time: history.versions.get(version) }
+      })
+      const pending = [...queue.slice(0, start), ...additions, ...queue.slice(start + removedCount),
+        ...queues[target === 'next-turn' ? 'next-step' : 'next-turn']]
+      const ids = pending.map(item => item.message.id)
+      if (new Set(ids).size !== ids.length) throw deny(snapshot, 'Decision Message has a duplicate Inbox identity')
+      const removed = queue.splice(start, removedCount, ...additions)
+      if (turnOpen && splice.outcome === undefined && additions.length === 0) {
+        for (const item of removed) claimed.set(item.message.id as string, { ...item, claimTime: event.time })
+      }
+      continue
+    }
+    if (event.type !== 'user/message') continue
+    const message = record(event.data)
+    const id = message?.id
+    if (typeof id !== 'string') continue
+    if (index === latest.eventIndex) {
+      const arrival = claimed.get(id)
+      if (
+        surfaced.has(id) || arrival === undefined
+        || canonicalMessage(arrival.message) !== canonicalMessage(latest.message)
+        || typeof arrival.time !== 'number' || !Number.isFinite(arrival.time)
+        || typeof arrival.claimTime !== 'number' || !Number.isFinite(arrival.claimTime)
+        || typeof latest.time !== 'number' || !Number.isFinite(latest.time)
+        || arrival.time > arrival.claimTime || arrival.claimTime > latest.time
+      ) throw deny(snapshot, 'Decision Message must be unchanged fresh user input claimed from the Inbox in this turn')
+      return arrival.time
+    }
+    surfaced.add(id)
+    claimed.delete(id)
+  }
+  throw deny(snapshot, 'Decision Message has no current Inbox claim')
 }
 
 function messageText(message: Record<string, unknown>): string {
@@ -161,15 +275,18 @@ export function deriveDecisionAuthority(input: DeriveDecisionAuthorityInput): De
   }
   const frontier = designFrontier(snapshot)
   if (frontier.length === 0) throw deny(snapshot, 'The Mission has no Design Frontier awaiting the user')
-  const turn = openTurn(session)
+  const events = sessionEvents(session)
+  const turn = openTurn(events)
   const latest = turn?.messages.at(-1)
   if (turn === undefined || latest === undefined) {
     throw deny(snapshot, 'mission_decide requires a Decision Message typed by the user in the current turn')
   }
-  // An answer must respond to questions the user could have seen, not predate them.
-  const askedAt = Math.max(...frontier.map(decision => Date.parse(decision.askedAt)))
-  if (typeof latest.time !== 'number' || !Number.isFinite(askedAt) || latest.time <= askedAt) {
-    throw deny(snapshot, 'The latest user message was written before the current questions were asked')
+  // A partial resolution changes the Frontier/revision without re-asking its
+  // remaining questions. Old queued input must not be rebound to that revision.
+  const currentFrontierAt = Math.max(Date.parse(snapshot.updatedAt), ...frontier.map(decision => Date.parse(decision.askedAt)))
+  const arrivedAt = claimedArrival(events, latest, snapshot)
+  if (!Number.isFinite(currentFrontierAt) || arrivedAt <= currentFrontierAt) {
+    throw deny(snapshot, 'The latest user message arrived before the current Design Frontier revision')
   }
   const { message } = latest
   const text = messageText(message)

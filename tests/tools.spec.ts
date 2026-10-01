@@ -3,6 +3,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { type ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import { describe, expect, it } from 'vitest'
+import { parseDecisionMessage } from '../src/adapters/decision-authority.ts'
 import { parseExternalAssessmentFailureV1 } from '../src/assurance-provider.ts'
 import type {
   MissionId,
@@ -518,6 +519,53 @@ describe('Mission tool Adapter', () => {
       }],
       resolvedTruncated: false,
     })
+  })
+
+  it('presents every question of an existing frozen Frontier above the new deployment ceiling', () => {
+    const prior = designSnapshot('design_decision_required')
+    const first = prior.designLedger!.decisions[0]!
+    const decisions = Array.from({ length: 33 }, (_, index) => ({
+      ...first,
+      decisionId: `D${index + 1}`,
+      subjectKey: `scope.legacy-${index + 1}`,
+      question: `Question ${index + 1}: keep the legacy behavior?`,
+      options: [
+        { optionId: 'A', label: `Keep behavior ${index + 1}`, consequence: `Users retain behavior ${index + 1}.` },
+        { optionId: 'B', label: `Change behavior ${index + 1}`, consequence: `Users lose behavior ${index + 1}.` },
+      ],
+      recommendationRationale: `The user originally requested behavior ${index + 1}.`,
+    }))
+    const frozen: MissionSnapshot = {
+      ...prior,
+      effectivePolicy: {
+        ...prior.effectivePolicy,
+        design: { schemaVersion: 1, budgets: { maxRounds: 3, maxQuestionsPerRound: 33, maxQuestions: 40 } },
+      },
+      designLedger: {
+        ...prior.designLedger!,
+        rounds: [{ ...prior.designLedger!.rounds[0]!, decisionIds: decisions.map(decision => decision.decisionId) }],
+        decisions,
+        resolutions: [],
+      },
+    }
+    const projected = missionTools.statusValue(frozen).design!
+
+    expect(projected.frontier).toHaveLength(33)
+    expect(projected.frontier.map(question => question.decisionId)).toEqual(decisions.map(question => question.decisionId))
+    expect(projected.frontier.at(-1)).toEqual({
+      decisionId: 'D33',
+      kind: 'user_decision',
+      category: 'scope',
+      question: decisions[32]!.question,
+      options: decisions[32]!.options,
+      recommendedOptionId: 'A',
+      recommendationRationale: decisions[32]!.recommendationRationale,
+    })
+    expect(projected.replySyntax).toContain('D33=A')
+    expect(parseDecisionMessage('accept all', decisions)?.resolutions).toEqual(
+      projected.frontier.map(question => ({ decisionId: question.decisionId, optionId: question.recommendedOptionId })),
+    )
+    expect(frozen.effectivePolicy.design?.budgets.maxQuestionsPerRound).toBe(33)
   })
 
   it('offers only cancellation after an exhausted Design Budget and Resume after a workspace change', () => {

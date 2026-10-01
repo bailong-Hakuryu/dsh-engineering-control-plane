@@ -19,7 +19,7 @@ import type {
   RolePolicyConfig,
   VerificationProfileConfig,
 } from './config.js'
-import { DEFAULT_ARTIFACT_BUDGETS, DEFAULT_DESIGN_BUDGETS } from './config.js'
+import { DEFAULT_ARTIFACT_BUDGETS, DEFAULT_DESIGN_BUDGETS, DESIGN_BUDGET_CEILINGS } from './config.js'
 import { canonicalizeEvidence } from './evidence/filesystem-store.js'
 import type {
   EffectiveArtifactBudgets,
@@ -78,6 +78,14 @@ export interface ResolvedDeploymentConfig {
 
 function positiveInteger(name: string, value: number): number {
   if (!Number.isSafeInteger(value) || value < 1) throw new TypeError(`${name} must be a positive safe integer`)
+  return value
+}
+
+function designBudget(name: keyof EffectiveDesignBudgets, value: number): number {
+  const label = `designBudgets.${name}`
+  positiveInteger(label, value)
+  const ceiling = DESIGN_BUDGET_CEILINGS[name]
+  if (value > ceiling) throw new TypeError(`${label} exceeds Product Ceiling ${ceiling}`)
   return value
 }
 
@@ -311,16 +319,16 @@ export function resolveDeploymentConfig(config: Config): ResolvedDeploymentConfi
   }
 
   const designBudgets: EffectiveDesignBudgets = {
-    maxRounds: positiveInteger(
-      'designBudgets.maxRounds',
+    maxRounds: designBudget(
+      'maxRounds',
       config.designBudgets?.maxRounds ?? DEFAULT_DESIGN_BUDGETS.maxRounds,
     ),
-    maxQuestionsPerRound: positiveInteger(
-      'designBudgets.maxQuestionsPerRound',
+    maxQuestionsPerRound: designBudget(
+      'maxQuestionsPerRound',
       config.designBudgets?.maxQuestionsPerRound ?? DEFAULT_DESIGN_BUDGETS.maxQuestionsPerRound,
     ),
-    maxQuestions: positiveInteger(
-      'designBudgets.maxQuestions',
+    maxQuestions: designBudget(
+      'maxQuestions',
       config.designBudgets?.maxQuestions ?? DEFAULT_DESIGN_BUDGETS.maxQuestions,
     ),
   }

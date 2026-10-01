@@ -118,9 +118,13 @@ D1=A D2=B
 全部接受
 ~~~
 
-<code>全部接受</code>（或 <code>accept all</code>）表示采用当前每个问题的推荐答案。<code>mission_decide</code> 只接受当前回合里、在问题提出之后由用户本人发送的消息；模型代答、插件注入的消息、子会话，以及与用户原话不一致的参数都会被拒绝。每个回答都绑定消息 ID 与摘要、Mission 修订号和问题集摘要，只能使用一次。回答完毕后，独立的设计完备性审查可以补充遗漏的问题；若有过用户决定，还需用户确认设计收口（<code>A</code> 确认，<code>B</code> 重新审视）才进入规划。已决定的内容作为约束性契约交给后续所有角色，完整的问答及其出处作为 <code>design-closure</code> 证据参与质量门禁。
+<code>全部接受</code>（或 <code>accept all</code>）表示采用当前每个问题的推荐答案。<code>mission_decide</code> 只接受当前回合里、在问题提出之后由用户本人发送的消息；模型代答、插件注入的消息、子会话，以及与用户原话不一致的参数都会被拒绝。每个回答都绑定消息 ID 与摘要、Mission 修订号和当前待决问题集摘要，在同一 Mission 中只能使用一次。回答完毕后，独立的设计完备性审查可以补充遗漏的问题；若有过用户决定，还需用户确认设计收口（<code>A</code> 确认，<code>B</code> 重新审视）才进入规划。已决定的内容作为约束性契约交给后续所有角色，完整的问答及其出处作为 <code>design-closure</code> 证据参与质量门禁。
 
-等待期间若工作区发生变化，回答仍会记录，但 Mission 保持阻塞（<code>workspace_changed</code>），需要 <code>mission_resume</code> 确认后继续。问题数量受 <code>designBudgets</code> 配置限制（默认最多 3 轮、每轮 5 题、共 12 题）；超出预算时 Mission 只能取消，不会自动采纳推荐答案。协议版本 1 的旧 Mission 按原流程运行。
+回答必须来自 Harness Inbox 在当前回合实际领取的完整用户消息，按消息入队时间校验，不能用延后的会话展示时间替代。问题提出前排队的旧回答、部分回答更新修订号前已排队的另一回答、被取消后仍投影或与实际领取内容不一致的消息、直接注入会话的消息和历史消息重放都会被拒绝（ADR 0097）。队列中的用户编辑仍可生效，但仅移动同一条消息不会刷新其时效。状态和卡片呈现完整待决问题、选项后果与推荐理由；设计审查若声称完成却仍报告阻塞项，也不能进入规划。
+
+等待期间若工作区发生变化，回答仍会记录，但 Mission 保持阻塞（<code>workspace_changed</code>），需要 <code>mission_resume</code> 确认后继续。问题数量受 <code>designBudgets</code> 配置限制（默认最多 3 轮、每轮 5 题、共 12 题）；新部署上限为 64 轮、每轮 32 题、共 512 个用户决定，超限配置会被拒绝。已冻结 Mission 的策略不改写，待决问题仍完整呈现。运行时超出预算的 Mission 只能取消，不会自动采纳推荐答案。协议版本 1 的旧 Mission 按原流程运行。
+
+当前消息消费只在同一 Mission 内判重；跨 Mission 单次消费、可验证的已展示问题记录和宿主用户身份解析尚未实现。Session 来源记录不代表已验证的多用户身份。
 
 ### 只读完整性检查
 
@@ -257,9 +261,13 @@ The package exposes <code>mission_start</code>, <code>mission_status</code>, <co
 
 New Missions use Protocol Version 2 (ADR 0096). Before planning, a read-only Planner design pass lists the choices the user must make, such as a change outside the stated objective. Each question has two to six options, a recommended answer, and a rationale. The Mission blocks with <code>design_decision_required</code> and releases its Write Lease. The model shows the questions in chat, and the user replies with the fixed grammar <code>D1=A D2=B</code>, or <code>accept all</code> / <code>全部接受</code> for every recommendation.
 
-<code>mission_decide</code> accepts only a message the user sent in the current turn after the questions were asked. It rejects model-only answers, plugin-injected messages, delegated sessions, and arguments that differ from what the user wrote. Each answer is bound to the message ID and digest, the Mission revision, and the digest of the questions shown, and can be used once. Afterwards an independent design-completeness review may add missing questions. If the user made any decision, the user must also confirm Design Closure (<code>A</code> confirms, <code>B</code> revisits) before planning starts. Later Roles receive the answers as a binding contract, and the full record with its provenance becomes <code>design-closure</code> Evidence required by the Quality Gate.
+<code>mission_decide</code> accepts only a message the user sent in the current turn after the questions were asked. It rejects model-only answers, plugin-injected messages, delegated sessions, and arguments that differ from what the user wrote. Each answer is bound to the message ID and digest, the Mission revision, and the current Frontier digest, and can be used once within that Mission. Afterwards an independent design-completeness review may add missing questions. If the user made any decision, the user must also confirm Design Closure (<code>A</code> confirms, <code>B</code> revisits) before planning starts. Later Roles receive the answers as a binding contract, and the full record with its provenance becomes <code>design-closure</code> Evidence required by the Quality Gate.
 
-If the workspace changes during the wait, the answers are recorded but the Mission stays blocked (<code>workspace_changed</code>) until <code>mission_resume</code> acknowledges the change. The <code>designBudgets</code> configuration bounds the questions: by default 3 rounds, 5 questions per round, and 12 in total. A Mission that exceeds a budget can only be cancelled; recommendations are never accepted automatically. Protocol Version 1 Missions keep their original flow.
+Answers must match the complete human message actually claimed from the Harness Inbox in the current turn. Admission checks its insertion time, rather than its later conversation projection time. Answers queued before the question or before a partial resolution changed the revision, projections of canceled input or messages differing from the claimed input, direct conversation injection, and historical message replay are refused (ADR 0097). Pending user edits remain supported, while merely moving the same message never refreshes its age. Status and cards present every open question, option consequence, and recommendation rationale. A design review claiming completeness while reporting a blocking finding cannot enter planning.
+
+If the workspace changes during the wait, the answers are recorded but the Mission stays blocked (<code>workspace_changed</code>) until <code>mission_resume</code> acknowledges the change. The <code>designBudgets</code> configuration defaults to 3 rounds, 5 questions per round, and 12 User Decisions in total. New deployments reject values above 64 rounds, 32 questions per round, or 512 User Decisions. Existing frozen Mission policies are preserved and their complete Frontiers remain visible. A Mission that exceeds its execution budget can only be cancelled; recommendations are never accepted automatically. Protocol Version 1 Missions keep their original flow.
+
+Message consumption currently prevents reuse within one Mission. Atomic cross-Mission consumption, a trusted presentation record, and host Principal resolution remain unimplemented. Session provenance does not establish verified multi-user identity.
 
 ## Read-only doctor
 

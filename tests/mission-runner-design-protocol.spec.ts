@@ -204,6 +204,25 @@ function roleSequence(requests: readonly RoleExecutionRequest[]): string[] {
 }
 
 describe('MissionRunner Design Protocol', () => {
+  it('blocks before planning when the independent design review contradicts its completeness claim', async () => {
+    const { requests, run } = await fixture(request => {
+      if (request.assignment === 'design') return designReady
+      if (request.assignment === 'design-completeness') {
+        return {
+          ...designReviewComplete,
+          findings: [{ code: 'scope_unresolved', severity: 'blocking' }],
+        }
+      }
+      return phaseOutputs[request.role]
+    })
+    const blocked = await run()
+    expect(blocked.status).toBe('BLOCKED')
+    expect(blocked.blocked?.reason.code).toBe('evidence_incomplete')
+    expect(blocked.designLedger?.closures).toEqual([])
+    expect(blocked.evidence.records.some(record => record.kind === 'design-closure')).toBe(false)
+    expect(roleSequence(requests)).toEqual(['planner:design', 'reviewer:design-completeness'])
+  })
+
   it('asks, waits, reviews, confirms closure, and only then plans with the decision as a binding contract', async () => {
     const { kernel, missionId, requests, run } = await fixture((request) => {
       if (request.assignment === 'design') {
