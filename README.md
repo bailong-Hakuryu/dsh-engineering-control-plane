@@ -128,7 +128,7 @@ D1=A D2=B
 
 ### 只读完整性检查
 
-安装包提供不修改状态的 doctor 命令，用于检查 SQLite 身份、Schema、Lease、Evidence 引用和摘要绑定：
+安装包提供不修改状态的 doctor 命令，用于检查 SQLite 身份、Schema、Lease、Evidence 引用、摘要绑定，以及回答消息的消费记录与每个 Design Ledger 是否一致：
 
 ~~~powershell
 dsh-control-plane doctor --pretty
@@ -275,7 +275,7 @@ Message consumption currently prevents reuse within one Mission. Atomic cross-Mi
 dsh-control-plane doctor --pretty
 ~~~
 
-The doctor checks SQLite identity, schema, leases, Evidence references, and digest bindings without creating, repairing, migrating, clearing, or deleting state. Exit codes are <code>0</code> (pass), <code>1</code> (issue found), and <code>2</code> (invocation failure).
+The doctor checks SQLite identity, schema, leases, Evidence references, digest bindings, and that Decision Message consumption records match every Design Ledger, without creating, repairing, migrating, clearing, or deleting state. Exit codes are <code>0</code> (pass), <code>1</code> (issue found), and <code>2</code> (invocation failure).
 
 ## Upgrading to 0.2.0
 

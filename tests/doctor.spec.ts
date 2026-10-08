@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { openSqliteMissionStore } from '../src/adapters/sqlite-mission-store.ts'
 import { sealAssuranceSubmissionV1 } from '../src/assurance-provider.ts'
@@ -11,8 +12,15 @@ import {
   createControlPlaneKernel,
   type EffectivePolicy,
   type MissionAuthority,
+  type MissionId,
   type RepositoryIdentity,
 } from '../src/kernel/index.ts'
+import {
+  DECIDED_AT,
+  decideAll,
+  designPolicy,
+  startBlockedOnDecision,
+} from './fixtures/design-decision.ts'
 
 const temporaryRoots: string[] = []
 
@@ -101,7 +109,8 @@ describe('read-only control-plane doctor', () => {
 
     expect(report).toMatchObject({
       ok: true,
-      database: { exists: true, schemaVersion: 2, quickCheck: 'ok' },
+      database: { exists: true, schemaVersion: 3, quickCheck: 'ok' },
+      decisionMessages: { consumed: 0 },
       missions: { total: 1, nonTerminal: 1, activeWriteLeases: 0 },
       evidence: { indexed: 0, valid: 0, missing: 0, corrupt: 0 },
       issues: [],
@@ -342,5 +351,88 @@ describe('read-only control-plane doctor', () => {
         recordId: 'missing-assurance-submission-record',
       })],
     })
+  })
+
+  async function decidedHome(): Promise<{ readonly home: string; readonly path: string; readonly missionId: MissionId }> {
+    const home = await temporaryHome()
+    const path = join(home, 'control-plane', 'control-plane.sqlite')
+    const store = await openSqliteMissionStore({ path })
+    const kernel = createControlPlaneKernel({
+      store,
+      nextMissionId: () => 'mission-doctor-decided',
+      now: () => DECIDED_AT,
+      resolveEffectivePolicy: () => designPolicy,
+    })
+    const evidenceStore = createFilesystemEvidenceStore({
+      root: join(home, 'control-plane', 'missions'),
+      nextRecordId: () => 'doctor-design-round',
+      now: () => DECIDED_AT,
+    })
+    const missionId = await startBlockedOnDecision(kernel, repository, {
+      idempotencyKey: 'doctor-decided-start',
+      designEvidence: id => evidenceStore.publish({
+        missionId: id,
+        attempt: 1,
+        kind: 'design-round',
+        schemaVersion: 1,
+        payload: { schemaVersion: 1, fixture: 'doctor-design-round' },
+      }),
+    })
+    await decideAll(kernel, repository, missionId, 'message-doctor')
+    await store.close()
+    return { home, path, missionId }
+  }
+
+  it('accepts consumption records that match every Design Ledger', async () => {
+    const { home } = await decidedHome()
+    await expect(inspectControlPlane({ dshHome: home })).resolves.toMatchObject({
+      ok: true,
+      decisionMessages: { consumed: 1 },
+      evidence: { indexed: 1, valid: 1, missing: 0, corrupt: 0 },
+      issues: [],
+    })
+  })
+
+  it.each([
+    ['missing', 'DELETE FROM decision_messages', 'decision_message_consumption_missing'],
+    [
+      'mismatched',
+      `UPDATE decision_messages SET frontier_digest = 'sha256:${'0'.repeat(64)}'`,
+      'decision_message_consumption_mismatch',
+    ],
+    [
+      'orphan',
+      `INSERT INTO decision_messages VALUES ('message-orphan', 'mission-doctor-decided', 'session-root',
+        'sha256:${'9'.repeat(64)}', 'sha256:${'8'.repeat(64)}', 1, '${DECIDED_AT}')`,
+      'orphan_decision_message_consumption',
+    ],
+  ])('reports a %s consumption record without repairing it', async (_case, tamperSql, code) => {
+    const { home, path, missionId } = await decidedHome()
+    const tamper = new DatabaseSync(path)
+    tamper.exec(tamperSql)
+    tamper.close()
+    const before = await readFile(path)
+
+    const report = await inspectControlPlane({ dshHome: home })
+
+    expect(report).toMatchObject({ ok: false, issues: [expect.objectContaining({ code, missionId })] })
+    expect(digest(await readFile(path))).toBe(digest(before))
+  })
+
+  it('reports a schema 2 store as requiring migration without migrating it', async () => {
+    const { home, path } = await decidedHome()
+    const downgrade = new DatabaseSync(path)
+    downgrade.exec('DROP TABLE decision_messages')
+    downgrade.exec('PRAGMA user_version = 2')
+    downgrade.close()
+    const before = await readFile(path)
+    const entries = (await readdir(join(home, 'control-plane'))).sort()
+
+    await expect(inspectControlPlane({ dshHome: home })).resolves.toMatchObject({
+      ok: false,
+      issues: [{ code: 'unsupported_database_format' }],
+    })
+    expect(digest(await readFile(path))).toBe(digest(before))
+    expect((await readdir(join(home, 'control-plane'))).sort()).toEqual(entries)
   })
 })

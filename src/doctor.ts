@@ -10,13 +10,18 @@ import {
   EvidenceStoreError,
 } from './evidence/filesystem-store.js'
 import { validateAssuranceSubmissionV1 } from './assurance-provider/submission.js'
-import type { MissionSnapshot } from './kernel/types.js'
+import {
+  ledgerDecisionMessageConsumptions,
+  sameDecisionMessageConsumption,
+} from './kernel/design-ledger.js'
+import type { DecisionMessageConsumption, MissionSnapshot } from './kernel/types.js'
 
 export interface DoctorIssue {
   readonly code: string
   readonly detail: string
   readonly missionId?: string
   readonly recordId?: string
+  readonly messageId?: string
 }
 
 export interface ControlPlaneDoctorReport {
@@ -39,6 +44,9 @@ export interface ControlPlaneDoctorReport {
     readonly valid: number
     readonly missing: number
     readonly corrupt: number
+  }
+  readonly decisionMessages: {
+    readonly consumed: number
   }
   readonly issues: readonly DoctorIssue[]
 }
@@ -66,6 +74,70 @@ function databaseIssue(error: unknown): DoctorIssue {
   }
 }
 
+/** Compare consumption records with every Design Ledger in both directions (ADR 0098). */
+function decisionMessageIssues(
+  snapshots: readonly MissionSnapshot[],
+  recorded: readonly DecisionMessageConsumption[],
+): DoctorIssue[] {
+  const issues: DoctorIssue[] = []
+  const expected = new Map<string, DecisionMessageConsumption>()
+  for (const snapshot of snapshots) {
+    let derived: readonly DecisionMessageConsumption[]
+    try {
+      derived = ledgerDecisionMessageConsumptions(snapshot)
+    } catch {
+      issues.push({
+        code: 'decision_message_consumption_mismatch',
+        detail: 'Resolutions of one Decision Message disagree within the Mission Ledger.',
+        missionId: snapshot.missionId,
+      })
+      continue
+    }
+    for (const consumption of derived) {
+      if (expected.has(consumption.messageId)) {
+        issues.push({
+          code: 'decision_message_consumption_mismatch',
+          detail: 'One Decision Message resolves questions in more than one Mission.',
+          missionId: consumption.missionId,
+          messageId: consumption.messageId,
+        })
+        continue
+      }
+      expected.set(consumption.messageId, consumption)
+    }
+  }
+  const byMessage = new Map(recorded.map(record => [record.messageId, record]))
+  for (const consumption of expected.values()) {
+    const record = byMessage.get(consumption.messageId)
+    if (record === undefined) {
+      issues.push({
+        code: 'decision_message_consumption_missing',
+        detail: 'A Decision Resolution has no consumption record.',
+        missionId: consumption.missionId,
+        messageId: consumption.messageId,
+      })
+    } else if (!sameDecisionMessageConsumption(record, consumption)) {
+      issues.push({
+        code: 'decision_message_consumption_mismatch',
+        detail: 'A consumption record disagrees with its Mission Ledger.',
+        missionId: consumption.missionId,
+        messageId: consumption.messageId,
+      })
+    }
+  }
+  for (const record of recorded) {
+    if (!expected.has(record.messageId)) {
+      issues.push({
+        code: 'orphan_decision_message_consumption',
+        detail: 'No Decision Resolution explains a consumption record.',
+        missionId: record.missionId,
+        messageId: record.messageId,
+      })
+    }
+  }
+  return issues
+}
+
 /** Inspect durable Mission and Evidence integrity without creating, migrating, or repairing anything. */
 export async function inspectControlPlane(
   options: InspectControlPlaneOptions = {},
@@ -83,6 +155,7 @@ export async function inspectControlPlane(
         database: { path: databasePath, exists: false },
         missions: { total: 0, nonTerminal: 0, activeWriteLeases: 0 },
         evidence: { indexed: 0, valid: 0, missing: 0, corrupt: 0 },
+        decisionMessages: { consumed: 0 },
         issues: [{ code: 'missing_database', detail: `No Mission database exists at "${databasePath}"` }],
       }
     }
@@ -92,6 +165,7 @@ export async function inspectControlPlane(
       database: { path: databasePath, exists: true },
       missions: { total: 0, nonTerminal: 0, activeWriteLeases: 0 },
       evidence: { indexed: 0, valid: 0, missing: 0, corrupt: 0 },
+      decisionMessages: { consumed: 0 },
       issues: [databaseIssue(error)],
     }
   }
@@ -106,6 +180,7 @@ export async function inspectControlPlane(
       database: { path: databasePath, exists: true },
       missions: { total: 0, nonTerminal: 0, activeWriteLeases: 0 },
       evidence: { indexed: 0, valid: 0, missing: 0, corrupt: 0 },
+      decisionMessages: { consumed: 0 },
       issues: [databaseIssue(error)],
     }
   }
@@ -251,6 +326,8 @@ export async function inspectControlPlane(
     }
   }
 
+  issues.push(...decisionMessageIssues(inspection.snapshots, inspection.decisionMessages))
+
   return {
     ok: issues.length === 0,
     home,
@@ -267,6 +344,7 @@ export async function inspectControlPlane(
       activeWriteLeases,
     },
     evidence: { indexed, valid, missing, corrupt },
+    decisionMessages: { consumed: inspection.decisionMessages.length },
     issues,
   }
 }
