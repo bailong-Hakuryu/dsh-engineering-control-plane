@@ -98,11 +98,15 @@ const ASSURANCE_ELIGIBILITY_FAILURE_CODES = new Set<AssuranceEligibilityFailureC
 export { createInMemoryMissionStore }
 export { MissionError }
 export {
+  decisionMessageConsumption,
+  decisionMessageConsumptions,
   designClosed,
   designFrontier,
   frontierDigest,
+  ledgerDecisionMessageConsumptions,
   nextDesignStep,
   protocolVersionOf,
+  sameDecisionMessageConsumption,
   DESIGN_CLOSURE_CONFIRM,
   DESIGN_CLOSURE_REVISIT,
 } from './design-ledger.js'

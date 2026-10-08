@@ -241,6 +241,18 @@ export interface DesignDecisionResolution {
   readonly authority: DecisionAuthority
 }
 
+/** One consumed Decision Message; its message ID is unique across the Mission Store (ADR 0098). */
+export interface DecisionMessageConsumption {
+  readonly messageId: string
+  readonly missionId: MissionId
+  readonly sessionId: string
+  readonly messageDigest: string
+  readonly frontierDigest: string
+  /** The Mission revision the answer was bound to. */
+  readonly missionRevision: number
+  readonly consumedAt: string
+}
+
 export type DesignRoundSource = 'planner' | 'design-reviewer' | 'closure'
 
 /** One Frontier Round; a round with questions carries the digest of the Frontier it opened. */

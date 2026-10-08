@@ -1,10 +1,13 @@
 import { createHash } from 'node:crypto'
 import type {
+  DecisionAuthority,
+  DecisionMessageConsumption,
   DesignDecisionCategory,
   DesignDecisionDraft,
   DesignDecisionRecord,
   DesignLedger,
   EffectiveDesignBudgets,
+  MissionId,
   MissionProtocolVersion,
   MissionSnapshot,
   PlannerChoiceDraft,
@@ -203,4 +206,75 @@ export function designBudgetViolation(
     return `${asked + questionCount} User Decisions would exceed maxQuestions ${budgets.maxQuestions}`
   }
   return undefined
+}
+
+/** The consumption a `decide` command records for its Decision Message (ADR 0098). */
+export function decisionMessageConsumption(
+  missionId: MissionId,
+  authority: DecisionAuthority,
+  consumedAt: string,
+): DecisionMessageConsumption {
+  return {
+    messageId: authority.messageId,
+    missionId,
+    sessionId: authority.sessionId,
+    messageDigest: authority.messageDigest,
+    frontierDigest: authority.frontierDigest,
+    missionRevision: authority.missionRevision,
+    consumedAt,
+  }
+}
+
+/** True when two consumptions agree on every binding. */
+export function sameDecisionMessageConsumption(
+  left: DecisionMessageConsumption,
+  right: DecisionMessageConsumption,
+): boolean {
+  return left.messageId === right.messageId
+    && left.missionId === right.missionId
+    && left.sessionId === right.sessionId
+    && left.messageDigest === right.messageDigest
+    && left.frontierDigest === right.frontierDigest
+    && left.missionRevision === right.missionRevision
+    && left.consumedAt === right.consumedAt
+}
+
+/**
+ * One consumption per Decision Message resolved in this Mission's Ledger, in
+ * Ledger order. Resolutions of one message that disagree on Session, digests,
+ * or revision cannot come from one `decide` command and throw.
+ */
+export function ledgerDecisionMessageConsumptions(snapshot: MissionSnapshot): readonly DecisionMessageConsumption[] {
+  const byMessage = new Map<string, DecisionMessageConsumption>()
+  for (const resolution of snapshot.designLedger?.resolutions ?? []) {
+    const derived = decisionMessageConsumption(snapshot.missionId, resolution.authority, resolution.resolvedAt)
+    const prior = byMessage.get(derived.messageId)
+    if (prior === undefined) {
+      byMessage.set(derived.messageId, derived)
+    } else if (
+      prior.sessionId !== derived.sessionId
+      || prior.messageDigest !== derived.messageDigest
+      || prior.frontierDigest !== derived.frontierDigest
+      || prior.missionRevision !== derived.missionRevision
+    ) {
+      throw new Error(`Decision Message '${derived.messageId}' has conflicting resolutions in Mission '${snapshot.missionId}'`)
+    }
+  }
+  return [...byMessage.values()]
+}
+
+/** Every consumption across the Store; a message resolved by two Missions throws. */
+export function decisionMessageConsumptions(
+  snapshots: readonly MissionSnapshot[],
+): readonly DecisionMessageConsumption[] {
+  const all = new Map<string, DecisionMessageConsumption>()
+  for (const snapshot of snapshots) {
+    for (const consumption of ledgerDecisionMessageConsumptions(snapshot)) {
+      if (all.has(consumption.messageId)) {
+        throw new Error(`Decision Message '${consumption.messageId}' was consumed by more than one Mission`)
+      }
+      all.set(consumption.messageId, consumption)
+    }
+  }
+  return [...all.values()]
 }
