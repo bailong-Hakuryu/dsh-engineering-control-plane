@@ -184,6 +184,55 @@ describe.each(storeFactories)('%s Store: Decision Message consumption', (_name, 
     await close()
   })
 
+  it('consumes a message that answered only part of the Frontier', async () => {
+    const { store, close } = await open()
+    const kernel = kernelOver(store)
+    const missionA = await startBlockedOnDecision(kernel, repositoryA, {
+      idempotencyKey: 'start-a',
+      decisions: [scopeDecision, rangeDecision],
+    })
+    const missionB = await startBlockedOnDecision(kernel, repositoryB, { idempotencyKey: 'start-b' })
+    const partial = await decisionAuthorityFor(kernel, repositoryA, missionA, 'message-partial')
+
+    await expect(kernel.dispatch({
+      kind: 'decide',
+      missionId: missionA,
+      expectedRevision: partial.missionRevision,
+      resolutions: [{ decisionId: 'D1', optionId: 'A' }],
+      authority: partial,
+      observedWorkspaceFingerprint: repositoryA.workspaceFingerprint,
+    }, deciderAuthority(repositoryA))).resolves.toMatchObject({ status: 'BLOCKED' })
+
+    await expect(decideAll(kernel, repositoryB, missionB, 'message-partial')).rejects.toMatchObject({
+      code: 'decision_authority_denied',
+      message: 'Decision Message was already used',
+    })
+    await close()
+  })
+
+  it('consumes a message whose answers leave the Mission blocked on workspace drift', async () => {
+    const { store, close } = await open()
+    const kernel = kernelOver(store)
+    const missionA = await startBlockedOnDecision(kernel, repositoryA, { idempotencyKey: 'start-a' })
+    const missionB = await startBlockedOnDecision(kernel, repositoryB, { idempotencyKey: 'start-b' })
+    const answer = await decisionAuthorityFor(kernel, repositoryA, missionA, 'message-drift')
+
+    await expect(kernel.dispatch({
+      kind: 'decide',
+      missionId: missionA,
+      expectedRevision: answer.missionRevision,
+      resolutions: [{ decisionId: 'D1', optionId: 'A' }],
+      authority: answer,
+      observedWorkspaceFingerprint: `sha256:${'3'.repeat(64)}`,
+    }, deciderAuthority(repositoryA))).resolves.toMatchObject({ status: 'BLOCKED' })
+
+    await expect(decideAll(kernel, repositoryB, missionB, 'message-drift')).rejects.toMatchObject({
+      code: 'decision_authority_denied',
+      message: 'Decision Message was already used',
+    })
+    await close()
+  })
+
   it('keeps refusing a retried message within its own Mission', async () => {
     const { store, close } = await open()
     const kernel = kernelOver(store)
