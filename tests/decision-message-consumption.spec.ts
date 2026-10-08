@@ -1,4 +1,9 @@
-import { describe, expect, it } from 'vitest'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
+import { afterEach, describe, expect, it } from 'vitest'
+import { openSqliteMissionStore } from '../src/adapters/sqlite-mission-store.ts'
 import {
   createControlPlaneKernel,
   createInMemoryMissionStore,
@@ -125,8 +130,33 @@ interface OpenedStore {
   readonly close: () => Promise<void>
 }
 
+const temporaryRoots: string[] = []
+
+afterEach(async () => {
+  await Promise.all(temporaryRoots.splice(0).map(path => rm(path, { recursive: true, force: true })))
+})
+
+async function temporaryDatabase(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-control-plane-consumption-'))
+  temporaryRoots.push(root)
+  return join(root, 'control-plane.sqlite')
+}
+
+function readDecisionMessages(path: string): Record<string, unknown>[] {
+  const db = new DatabaseSync(path, { readOnly: true })
+  try {
+    return db.prepare('SELECT * FROM decision_messages ORDER BY message_id').all() as Record<string, unknown>[]
+  } finally {
+    db.close()
+  }
+}
+
 const storeFactories: [string, () => Promise<OpenedStore>][] = [
   ['in-memory', async () => ({ store: createInMemoryMissionStore(), close: async () => {} })],
+  ['SQLite', async () => {
+    const store = await openSqliteMissionStore({ path: await temporaryDatabase() })
+    return { store, close: () => store.close() }
+  }],
 ]
 
 function kernelOver(store: MissionStore) {
@@ -335,5 +365,61 @@ describe.each(storeFactories)('%s Store: consumption contract', (_name, open) =>
     }))).resolves.toMatchObject({ kind: 'decision_message_consumed', snapshot: { revision: base.revision + 1 } })
     expect((await store.get(missionId))?.revision).toBe(base.revision + 1)
     await close()
+  })
+})
+
+describe('SQLite Store: Decision Message consumption across connections', () => {
+  it('lets exactly one connection consume a message and keeps it consumed after restart', async () => {
+    const path = await temporaryDatabase()
+    const first = await openSqliteMissionStore({ path })
+    const second = await openSqliteMissionStore({ path })
+    const firstKernel = createControlPlaneKernel({
+      store: first,
+      nextMissionId: missionIds('mission-a', 'mission-b'),
+      now: () => DECIDED_AT,
+      resolveEffectivePolicy: () => designPolicy,
+    })
+    const secondKernel = createControlPlaneKernel({
+      store: second,
+      nextMissionId: missionIds(),
+      now: () => DECIDED_AT,
+      resolveEffectivePolicy: () => designPolicy,
+    })
+    const missionA = await startBlockedOnDecision(firstKernel, repositoryA, { idempotencyKey: 'start-a' })
+    const missionB = await startBlockedOnDecision(firstKernel, repositoryB, { idempotencyKey: 'start-b' })
+
+    const outcomes = await Promise.allSettled([
+      decideAll(firstKernel, repositoryA, missionA, 'message-raced'),
+      decideAll(secondKernel, repositoryB, missionB, 'message-raced'),
+    ])
+
+    expect(outcomes.filter(outcome => outcome.status === 'fulfilled')).toHaveLength(1)
+    expect(outcomes.find(outcome => outcome.status === 'rejected'))
+      .toMatchObject({ reason: { code: 'decision_authority_denied' } })
+    await first.close()
+    await second.close()
+
+    const rows = readDecisionMessages(path)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({
+      message_id: 'message-raced',
+      session_id: 'session-root',
+      message_digest: MESSAGE_DIGEST,
+      consumed_at: DECIDED_AT,
+    })
+    const loser = rows[0]?.mission_id === missionA
+      ? { missionId: missionB, repository: repositoryB }
+      : { missionId: missionA, repository: repositoryA }
+
+    const reopened = await openSqliteMissionStore({ path })
+    const reopenedKernel = createControlPlaneKernel({
+      store: reopened,
+      nextMissionId: missionIds(),
+      now: () => DECIDED_AT,
+      resolveEffectivePolicy: () => designPolicy,
+    })
+    await expect(decideAll(reopenedKernel, loser.repository, loser.missionId, 'message-raced'))
+      .rejects.toMatchObject({ code: 'decision_authority_denied' })
+    await reopened.close()
   })
 })

@@ -1,7 +1,8 @@
 import { mkdir, open } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
-import { backup, DatabaseSync } from 'node:sqlite'
+import { backup, DatabaseSync, type StatementSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
+import { decisionMessageConsumptions } from '../kernel/design-ledger.js'
 import {
   resolveMissionChange,
   type MissionChange,
@@ -9,10 +10,10 @@ import {
   type MissionUpdate,
   type StartAcceptance,
 } from '../kernel/memory-store.js'
-import type { MissionId, MissionSnapshot } from '../kernel/types.js'
+import type { DecisionMessageConsumption, MissionId, MissionSnapshot } from '../kernel/types.js'
 
 /** Current on-disk Mission Store schema version. */
-export const MISSION_STORE_SCHEMA_VERSION = 2
+export const MISSION_STORE_SCHEMA_VERSION = 3
 /** `DSHC` encoded as a positive SQLite application id. */
 export const MISSION_STORE_APPLICATION_ID = 0x4453_4843
 
@@ -32,6 +33,7 @@ export interface SqliteMissionStoreInspection {
   readonly applicationId: number
   readonly quickCheck: string
   readonly snapshots: readonly MissionSnapshot[]
+  readonly decisionMessages: readonly DecisionMessageConsumption[]
 }
 
 /** Stable fail-closed persistence diagnostics. */
@@ -60,7 +62,18 @@ interface MissionRow {
   readonly snapshot_json: string
 }
 
-const SCHEMA_SQL = `
+interface DecisionMessageRow {
+  readonly message_id: string
+  readonly mission_id: string
+  readonly session_id: string
+  readonly message_digest: string
+  readonly frontier_digest: string
+  readonly mission_revision: number
+  readonly consumed_at: string
+}
+
+/** Tables shared by schema 1, 2 and 3. */
+const MISSION_TABLES_SQL = `
   CREATE TABLE missions (
     mission_id      TEXT PRIMARY KEY,
     canonical_root  TEXT NOT NULL,
@@ -79,6 +92,51 @@ const SCHEMA_SQL = `
     mission_id      TEXT NOT NULL REFERENCES missions(mission_id)
   ) STRICT;
 `
+
+/** Store-wide single use of Decision Messages, added in schema 3 (ADR 0098). */
+const DECISION_MESSAGES_SQL = `
+  CREATE TABLE decision_messages (
+    message_id       TEXT PRIMARY KEY,
+    mission_id       TEXT NOT NULL REFERENCES missions(mission_id),
+    session_id       TEXT NOT NULL,
+    message_digest   TEXT NOT NULL,
+    frontier_digest  TEXT NOT NULL,
+    mission_revision INTEGER NOT NULL CHECK (mission_revision >= 1),
+    consumed_at      TEXT NOT NULL
+  ) STRICT;
+`
+
+const SCHEMA_SQL = `${MISSION_TABLES_SQL}${DECISION_MESSAGES_SQL}`
+
+const INSERT_DECISION_MESSAGE_SQL = `
+  INSERT INTO decision_messages (
+    message_id, mission_id, session_id, message_digest, frontier_digest, mission_revision, consumed_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?)
+`
+
+function insertDecisionMessage(statement: StatementSync, consumption: DecisionMessageConsumption): void {
+  statement.run(
+    consumption.messageId,
+    consumption.missionId,
+    consumption.sessionId,
+    consumption.messageDigest,
+    consumption.frontierDigest,
+    consumption.missionRevision,
+    consumption.consumedAt,
+  )
+}
+
+function decodeDecisionMessage(row: DecisionMessageRow): DecisionMessageConsumption {
+  return {
+    messageId: row.message_id,
+    missionId: row.mission_id as MissionId,
+    sessionId: row.session_id,
+    messageDigest: row.message_digest,
+    frontierDigest: row.frontier_digest,
+    missionRevision: row.mission_revision,
+    consumedAt: row.consumed_at,
+  }
+}
 
 function integerField(value: unknown, key: string): number {
   if (typeof value !== 'object' || value === null) {
@@ -111,24 +169,27 @@ function normalizedSchema(db: DatabaseSync): readonly unknown[] {
   })
 }
 
-let canonicalSchema: readonly unknown[] | undefined
+const canonicalSchemas = new Map<number, readonly unknown[]>()
 
-function expectedSchema(): readonly unknown[] {
-  canonicalSchema ??= (() => {
+/** The normalized schema of one on-disk version; schemas 1 and 2 share their tables. */
+function expectedSchema(version: number): readonly unknown[] {
+  let schema = canonicalSchemas.get(version)
+  if (schema === undefined) {
     const reference = new DatabaseSync(':memory:')
     try {
-      reference.exec(SCHEMA_SQL)
-      return normalizedSchema(reference)
+      reference.exec(version === MISSION_STORE_SCHEMA_VERSION ? SCHEMA_SQL : MISSION_TABLES_SQL)
+      schema = normalizedSchema(reference)
     } finally {
       reference.close()
     }
-  })()
-  return canonicalSchema
+    canonicalSchemas.set(version, schema)
+  }
+  return schema
 }
 
-function validateSchema(db: DatabaseSync, path: string): void {
+function validateSchema(db: DatabaseSync, path: string, version = MISSION_STORE_SCHEMA_VERSION): void {
   const actual = JSON.stringify(normalizedSchema(db))
-  const expected = JSON.stringify(expectedSchema())
+  const expected = JSON.stringify(expectedSchema(version))
   if (actual !== expected) {
     throw new MissionStoreFormatError(
       'corrupt_store',
@@ -229,7 +290,7 @@ function preflightExistingDatabase(path: string): void {
     if (applicationId !== MISSION_STORE_APPLICATION_ID) {
       throw new MissionStoreFormatError('corrupt_store', `Mission database at "${path}" has a foreign application id`)
     }
-    validateSchema(db, path)
+    validateSchema(db, path, version)
     const rows = db.prepare(`
       SELECT mission_id, canonical_root, revision, status, snapshot_json
       FROM missions
@@ -275,7 +336,7 @@ async function migrateIfRequired(db: DatabaseSync, path: string, onDisk: number)
   }
 
   await backup(db, backupPath(path, onDisk))
-  if (onDisk !== 1) {
+  if (onDisk !== 1 && onDisk !== 2) {
     throw new MissionStoreFormatError(
       'unsupported_format',
       `Mission database migration from schema ${onDisk} is not available in this build`,
@@ -285,7 +346,7 @@ async function migrateIfRequired(db: DatabaseSync, path: string, onDisk: number)
   if (applicationId !== MISSION_STORE_APPLICATION_ID) {
     throw new MissionStoreFormatError('corrupt_store', `Mission database at "${path}" has a foreign application id`)
   }
-  validateSchema(db, path)
+  validateSchema(db, path, onDisk)
   beginImmediate(db)
   try {
     const rows = db.prepare(`
@@ -294,22 +355,39 @@ async function migrateIfRequired(db: DatabaseSync, path: string, onDisk: number)
       ORDER BY mission_id
     `).all() as unknown as MissionRow[]
     const update = db.prepare('UPDATE missions SET snapshot_json = ? WHERE mission_id = ?')
-    for (const row of rows) {
-      const legacy = decodeSnapshot(row, path) as MissionSnapshot & { readonly writeLease?: unknown }
+    const snapshots = rows.map((row) => {
+      const decoded = decodeSnapshot(row, path)
+      if (onDisk !== 1) return decoded
+      const legacy = decoded as MissionSnapshot & { readonly writeLease?: unknown }
       if (legacy.writeLease !== undefined || typeof legacy.updatedAt !== 'string') {
         throw new MissionStoreFormatError(
           'corrupt_store',
           `Mission '${legacy.missionId}' cannot be migrated from schema 1`,
         )
       }
-      update.run(JSON.stringify({
+      const migrated = {
         ...legacy,
         writeLease: {
           fencingToken: 0,
           releasedAt: legacy.updatedAt,
         },
-      } satisfies MissionSnapshot), legacy.missionId)
+      } satisfies MissionSnapshot
+      update.run(JSON.stringify(migrated), legacy.missionId)
+      return migrated
+    })
+    let consumptions: readonly DecisionMessageConsumption[]
+    try {
+      consumptions = decisionMessageConsumptions(snapshots)
+    } catch (error) {
+      throw new MissionStoreFormatError(
+        'corrupt_store',
+        `Mission database at "${path}" has conflicting Decision Message consumptions`,
+        { cause: error },
+      )
     }
+    db.exec(DECISION_MESSAGES_SQL)
+    const insert = db.prepare(INSERT_DECISION_MESSAGE_SQL)
+    for (const consumption of consumptions) insertDecisionMessage(insert, consumption)
     db.exec(`PRAGMA user_version = ${MISSION_STORE_SCHEMA_VERSION}`)
     db.exec('COMMIT')
   } catch (error) {
@@ -482,9 +560,18 @@ export class SqliteMissionStore implements MissionStore {
         return { kind: 'revision_conflict', snapshot: current }
       }
 
-      const { snapshot: next } = resolveMissionChange(missionId, expectedRevision, update(current))
+      const { snapshot: next, consumes } = resolveMissionChange(missionId, expectedRevision, update(current))
       if (next.missionId !== current.missionId || next.revision !== current.revision + 1) {
         throw new Error('Mission update must preserve identity and increment revision exactly once')
+      }
+      if (consumes !== undefined) {
+        const consumed = this.db.prepare('SELECT 1 AS consumed FROM decision_messages WHERE message_id = ?')
+          .get(consumes.messageId)
+        if (consumed !== undefined) {
+          this.db.exec('COMMIT')
+          return { kind: 'decision_message_consumed', snapshot: current }
+        }
+        insertDecisionMessage(this.db.prepare(INSERT_DECISION_MESSAGE_SQL), consumes)
       }
       const result = this.db.prepare(`
         UPDATE missions
@@ -573,12 +660,18 @@ export function inspectSqliteMissionStore(path: string): SqliteMissionStoreInspe
       FROM missions
       ORDER BY updated_at, mission_id
     `).all() as unknown as MissionRow[]
+    const decisionMessages = db.prepare(`
+      SELECT message_id, mission_id, session_id, message_digest, frontier_digest, mission_revision, consumed_at
+      FROM decision_messages
+      ORDER BY consumed_at, message_id
+    `).all() as unknown as DecisionMessageRow[]
     return {
       path: actual,
       schemaVersion,
       applicationId,
       quickCheck,
       snapshots: rows.map(row => decodeSnapshot(row, actual)),
+      decisionMessages: decisionMessages.map(decodeDecisionMessage),
     }
   } finally {
     db.close()

@@ -15,6 +15,16 @@ import {
   type MissionAuthority,
   type RepositoryIdentity,
 } from '../src/kernel/index.ts'
+import {
+  DECIDED_AT,
+  decideAll,
+  designPolicy,
+  missionIds,
+  rangeDecision,
+  repositoryAt,
+  scopeDecision,
+  startBlockedOnDecision,
+} from './fixtures/design-decision.ts'
 
 const temporaryRoots: string[] = []
 
@@ -287,6 +297,7 @@ describe('SqliteMissionStore', () => {
     expect(reopened.prepare('PRAGMA user_version').get()).toMatchObject({
       user_version: MISSION_STORE_SCHEMA_VERSION,
     })
+    expect(reopened.prepare('SELECT count(*) AS count FROM decision_messages').get()).toMatchObject({ count: 0 })
     reopened.close()
   })
 
@@ -320,5 +331,104 @@ describe('SqliteMissionStore', () => {
     } catch (error) {
       expect(error).toMatchObject({ code: 'corrupt_store' })
     }
+  })
+
+  const repositoryA = repositoryAt('D:/migration-a')
+  const repositoryB = repositoryAt('D:/migration-b')
+
+  function decisionKernel(store: Awaited<ReturnType<typeof openSqliteMissionStore>>, ...ids: readonly string[]) {
+    return createControlPlaneKernel({
+      store,
+      nextMissionId: missionIds(...ids),
+      now: () => DECIDED_AT,
+      resolveEffectivePolicy: () => designPolicy,
+    })
+  }
+
+  function downgradeToSchema2(path: string): void {
+    const db = new DatabaseSync(path)
+    db.exec('DROP TABLE decision_messages')
+    db.exec('PRAGMA user_version = 2')
+    db.close()
+  }
+
+  it('backs up a v2 store and backfills one consumption per answered message', async () => {
+    const path = await temporaryDatabase()
+    const original = await openSqliteMissionStore({ path })
+    const kernel = decisionKernel(original, 'mission-a', 'mission-b')
+    const missionA = await startBlockedOnDecision(kernel, repositoryA, {
+      idempotencyKey: 'start-a',
+      decisions: [scopeDecision, rangeDecision],
+    })
+    const missionB = await startBlockedOnDecision(kernel, repositoryB, { idempotencyKey: 'start-b' })
+    await decideAll(kernel, repositoryA, missionA, 'message-a')
+    const answeredRevision = (await original.get(missionA))!.designLedger!.resolutions[0]!.authority.missionRevision
+    await original.close()
+    downgradeToSchema2(path)
+
+    const migrated = await openSqliteMissionStore({ path })
+    const migratedKernel = decisionKernel(migrated)
+    await expect(decideAll(migratedKernel, repositoryB, missionB, 'message-a'))
+      .rejects.toMatchObject({ code: 'decision_authority_denied' })
+    await expect(decideAll(migratedKernel, repositoryB, missionB, 'message-b'))
+      .resolves.toMatchObject({ status: 'ANALYZING' })
+    await migrated.close()
+
+    const files = await readdir(dirname(path))
+    expect(files.some(file => file.startsWith('control-plane.sqlite.v2.backup-'))).toBe(true)
+    const db = new DatabaseSync(path, { readOnly: true })
+    expect(db.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 3 })
+    expect(db.prepare(`
+      SELECT message_id, mission_id, session_id, mission_revision, consumed_at
+      FROM decision_messages
+      ORDER BY message_id
+    `).all()).toEqual([
+      {
+        message_id: 'message-a',
+        mission_id: missionA,
+        session_id: 'session-root',
+        mission_revision: answeredRevision,
+        consumed_at: DECIDED_AT,
+      },
+      {
+        message_id: 'message-b',
+        mission_id: missionB,
+        session_id: 'session-root',
+        mission_revision: expect.any(Number),
+        consumed_at: DECIDED_AT,
+      },
+    ])
+    db.close()
+  })
+
+  it('refuses to migrate a v2 store whose two Missions consumed one Decision Message', async () => {
+    const path = await temporaryDatabase()
+    const original = await openSqliteMissionStore({ path })
+    const kernel = decisionKernel(original, 'mission-a', 'mission-b')
+    const missionA = await startBlockedOnDecision(kernel, repositoryA, { idempotencyKey: 'start-a' })
+    const missionB = await startBlockedOnDecision(kernel, repositoryB, { idempotencyKey: 'start-b' })
+    await decideAll(kernel, repositoryA, missionA, 'message-a')
+    await decideAll(kernel, repositoryB, missionB, 'message-b')
+    await original.close()
+    downgradeToSchema2(path)
+    const tamper = new DatabaseSync(path)
+    const row = tamper.prepare('SELECT snapshot_json FROM missions WHERE mission_id = ?').get(missionB) as {
+      readonly snapshot_json: string
+    }
+    const reused = row.snapshot_json.replaceAll('"message-b"', '"message-a"')
+    tamper.prepare('UPDATE missions SET snapshot_json = ? WHERE mission_id = ?').run(reused, missionB)
+    tamper.close()
+
+    await expect(openSqliteMissionStore({ path })).rejects.toMatchObject({ code: 'corrupt_store' })
+
+    const files = await readdir(dirname(path))
+    expect(files.some(file => file.startsWith('control-plane.sqlite.v2.backup-'))).toBe(true)
+    const db = new DatabaseSync(path, { readOnly: true })
+    expect(db.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 2 })
+    expect(db.prepare("SELECT name FROM sqlite_schema WHERE name = 'decision_messages'").all()).toEqual([])
+    expect((db.prepare('SELECT snapshot_json FROM missions WHERE mission_id = ?').get(missionB) as {
+      readonly snapshot_json: string
+    }).snapshot_json).toBe(reused)
+    db.close()
   })
 })
