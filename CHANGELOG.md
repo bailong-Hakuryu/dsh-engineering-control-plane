@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- **Decision Message consumption (ADR 0098):** a Decision Message can be
+  consumed once across the whole Mission Store, not only within one Mission.
+  `decide` declares the consumption, and the Store writes it in the same
+  transaction as the answer. Reuse for another Mission is refused with
+  `decision_authority_denied` without revealing that Mission.
+- The Mission Store moves to SQLite schema 3. Opening a schema 1 or 2 Store
+  backs it up, then backfills one record per answered message under the write
+  lock, so hosts that start together open it safely. A message answered in
+  two Missions counts as corruption: migration rolls back and the plugin stays
+  in Safe Mode. The upgrade is one-way; 0.2.2 cannot open a schema 3 Store
+  until the backup is restored.
+- `MissionStore.update` callbacks may now return `{ snapshot, consumes }`.
+  A custom Store must record `consumes` in the same transaction as the Mission
+  write and return `decision_message_consumed` for a message ID it already
+  holds; storing the returned object as the Mission is wrong.
+- `dsh-control-plane doctor` compares the consumption records with every
+  Design Ledger and reports missing, mismatched, and orphan records.
 - Admit DeepSeek Harness `0.2.0-rc.2`, npm `latest` since 2026-09-29, into
   the exact peer disjunction. It ships the same Cordis graph as 0.2.0-rc.1,
   and its matrix lanes failed only the fail-closed version admission.

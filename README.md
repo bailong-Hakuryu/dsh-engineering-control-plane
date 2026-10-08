@@ -124,7 +124,7 @@ D1=A D2=B
 
 等待期间若工作区发生变化，回答仍会记录，但 Mission 保持阻塞（<code>workspace_changed</code>），需要 <code>mission_resume</code> 确认后继续。问题数量受 <code>designBudgets</code> 配置限制（默认最多 3 轮、每轮 5 题、共 12 题）；新部署上限为 64 轮、每轮 32 题、共 512 个用户决定，超限配置会被拒绝。已冻结 Mission 的策略不改写，待决问题仍完整呈现。运行时超出预算的 Mission 只能取消，不会自动采纳推荐答案。协议版本 1 的旧 Mission 按原流程运行。
 
-当前消息消费只在同一 Mission 内判重；跨 Mission 单次消费、可验证的已展示问题记录和宿主用户身份解析尚未实现。Session 来源记录不代表已验证的多用户身份。
+每条回答消息在整个 Mission Store 中只能使用一次：消费记录与回答在同一事务中写入，用于另一个 Mission 时会被拒绝，且不透露那个 Mission（ADR 0098）。可验证的已展示问题记录和宿主用户身份解析尚未实现。Session 来源记录不代表已验证的多用户身份。
 
 ### 只读完整性检查
 
@@ -267,7 +267,7 @@ Answers must match the complete human message actually claimed from the Harness 
 
 If the workspace changes during the wait, the answers are recorded but the Mission stays blocked (<code>workspace_changed</code>) until <code>mission_resume</code> acknowledges the change. The <code>designBudgets</code> configuration defaults to 3 rounds, 5 questions per round, and 12 User Decisions in total. New deployments reject values above 64 rounds, 32 questions per round, or 512 User Decisions. Existing frozen Mission policies are preserved and their complete Frontiers remain visible. A Mission that exceeds its execution budget can only be cancelled; recommendations are never accepted automatically. Protocol Version 1 Missions keep their original flow.
 
-Message consumption currently prevents reuse within one Mission. Atomic cross-Mission consumption, a trusted presentation record, and host Principal resolution remain unimplemented. Session provenance does not establish verified multi-user identity.
+Each Decision Message can be used once across the whole Mission Store: its consumption commits in the same transaction as the answer, and reuse for another Mission is refused without revealing that Mission (ADR 0098). A trusted presentation record and host Principal resolution remain unimplemented. Session provenance does not establish verified multi-user identity.
 
 ## Read-only doctor
 

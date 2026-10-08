@@ -56,6 +56,10 @@ _Avoid_: Edited question, chat reply, Planner Choice
 A canonical user-role message that deterministically states one or more answers from exactly one current Design Frontier and supplies the source provenance from which `mission_decide` derives single-use Decision Authority.
 _Avoid_: Direct browser mutation, model-authored answer, Decision Resolution
 
+**Decision Message Consumption**:
+The append-only Mission Store record that one Decision Message was used, binding its Mission, Session, message digest, Frontier Digest, and Mission Revision so that the message can never authorize a resolution in another Mission.
+_Avoid_: Ledger scan, per-Session cache, idempotency key
+
 **Decision Grammar**:
 The host-owned canonical syntax that maps a Decision Message to explicit question answers, including a deterministic accept-all alias for the recommended answers of one exact Frontier Round.
 _Avoid_: Model interpretation of arbitrary prose, browser RPC mutation, fuzzy question matching
