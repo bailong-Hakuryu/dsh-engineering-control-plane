@@ -19,6 +19,8 @@ import {
   DECIDED_AT,
   decideAll,
   designPolicy,
+  missionIds,
+  repositoryAt,
   startBlockedOnDecision,
 } from './fixtures/design-decision.ts'
 
@@ -417,6 +419,113 @@ describe('read-only control-plane doctor', () => {
 
     expect(report).toMatchObject({ ok: false, issues: [expect.objectContaining({ code, missionId })] })
     expect(digest(await readFile(path))).toBe(digest(before))
+  })
+
+  async function twoDecidedMissionsHome() {
+    const home = await temporaryHome()
+    const path = join(home, 'control-plane', 'control-plane.sqlite')
+    const store = await openSqliteMissionStore({ path })
+    const kernel = createControlPlaneKernel({
+      store,
+      nextMissionId: missionIds('mission-doctor-a', 'mission-doctor-b'),
+      now: () => DECIDED_AT,
+      resolveEffectivePolicy: () => designPolicy,
+    })
+    let sequence = 0
+    const evidenceStore = createFilesystemEvidenceStore({
+      root: join(home, 'control-plane', 'missions'),
+      nextRecordId: () => `doctor-design-round-${++sequence}`,
+      now: () => DECIDED_AT,
+    })
+    const designEvidence = (id: MissionId) => evidenceStore.publish({
+      missionId: id,
+      attempt: 1,
+      kind: 'design-round',
+      schemaVersion: 1,
+      payload: { schemaVersion: 1, fixture: 'doctor-design-round' },
+    })
+    const repositoryB = repositoryAt('D:/doctor-fixture-b')
+    const missionA = await startBlockedOnDecision(kernel, repository, { idempotencyKey: 'doctor-a', designEvidence })
+    const missionB = await startBlockedOnDecision(kernel, repositoryB, { idempotencyKey: 'doctor-b', designEvidence })
+    await decideAll(kernel, repository, missionA, 'message-doctor-a')
+    await decideAll(kernel, repositoryB, missionB, 'message-doctor-b')
+    await store.close()
+    return { home, path, missionA, missionB }
+  }
+
+  type LedgerResolution = { authority: { sessionId: string } }
+
+  function rewriteResolutions(
+    path: string,
+    missionId: MissionId,
+    rewrite: (resolutions: LedgerResolution[], snapshots: Map<string, { designLedger: { resolutions: LedgerResolution[] } }>) => LedgerResolution[],
+  ): void {
+    const db = new DatabaseSync(path)
+    const rows = db.prepare('SELECT mission_id, snapshot_json FROM missions').all() as {
+      readonly mission_id: string
+      readonly snapshot_json: string
+    }[]
+    const snapshots = new Map(rows.map(row => [row.mission_id, JSON.parse(row.snapshot_json) as {
+      designLedger: { resolutions: LedgerResolution[] }
+    }]))
+    const snapshot = snapshots.get(missionId)!
+    snapshot.designLedger.resolutions = rewrite(snapshot.designLedger.resolutions, snapshots)
+    db.prepare('UPDATE missions SET snapshot_json = ? WHERE mission_id = ?').run(JSON.stringify(snapshot), missionId)
+    db.close()
+  }
+
+  it('reports one Decision Message resolved in two Missions', async () => {
+    const { home, path, missionA, missionB } = await twoDecidedMissionsHome()
+    rewriteResolutions(path, missionB, (resolutions, snapshots) => [
+      ...resolutions,
+      ...snapshots.get(missionA)!.designLedger.resolutions,
+    ])
+
+    await expect(inspectControlPlane({ dshHome: home })).resolves.toMatchObject({
+      ok: false,
+      issues: [{
+        code: 'decision_message_consumption_mismatch',
+        detail: 'One Decision Message resolves questions in more than one Mission.',
+        missionId: missionB,
+        messageId: 'message-doctor-a',
+      }],
+    })
+  })
+
+  it('reports resolutions of one Decision Message that disagree within a Ledger', async () => {
+    const { home, path, missionA } = await twoDecidedMissionsHome()
+    rewriteResolutions(path, missionA, resolutions => [
+      ...resolutions,
+      ...resolutions.map(resolution => ({
+        ...resolution,
+        authority: { ...resolution.authority, sessionId: 'session-other' },
+      })),
+    ])
+
+    const report = await inspectControlPlane({ dshHome: home })
+
+    expect(report.ok).toBe(false)
+    expect(report.issues).toContainEqual(expect.objectContaining({
+      code: 'decision_message_consumption_mismatch',
+      missionId: missionA,
+    }))
+  })
+
+  it('reports a consumption record bound to another Mission', async () => {
+    const { home, path, missionA, missionB } = await twoDecidedMissionsHome()
+    const tamper = new DatabaseSync(path)
+    tamper.prepare("UPDATE decision_messages SET mission_id = ? WHERE message_id = 'message-doctor-a'").run(missionB)
+    tamper.close()
+
+    await expect(inspectControlPlane({ dshHome: home })).resolves.toMatchObject({
+      ok: false,
+      decisionMessages: { consumed: 2 },
+      issues: [{
+        code: 'decision_message_consumption_mismatch',
+        missionId: missionA,
+        messageId: 'message-doctor-a',
+      }],
+    })
   })
 
   it('reports a schema 2 store as requiring migration without migrating it', async () => {
