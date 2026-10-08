@@ -2,7 +2,7 @@ import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   MISSION_STORE_APPLICATION_ID,
   MISSION_STORE_SCHEMA_VERSION,
@@ -479,6 +479,30 @@ describe('SqliteMissionStore', () => {
     expect(db.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 3 })
     expect(db.prepare('SELECT message_id FROM decision_messages').all()).toEqual([{ message_id: 'message-a' }])
     db.close()
+  })
+
+  it('gives concurrent hosts distinct backups within one millisecond', async () => {
+    const path = await temporaryDatabase()
+    const original = await openSqliteMissionStore({ path })
+    const kernel = decisionKernel(original, 'mission-a')
+    const missionA = await startBlockedOnDecision(kernel, repositoryA, { idempotencyKey: 'start-a' })
+    await decideAll(kernel, repositoryA, missionA, 'message-a')
+    await original.close()
+    downgradeToSchema2(path)
+
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date(DECIDED_AT))
+    let opened: PromiseSettledResult<Awaited<ReturnType<typeof openSqliteMissionStore>>>[]
+    try {
+      opened = await Promise.allSettled([openSqliteMissionStore({ path }), openSqliteMissionStore({ path })])
+    } finally {
+      vi.useRealTimers()
+    }
+    for (const outcome of opened) if (outcome.status === 'fulfilled') await outcome.value.close()
+
+    expect(opened.map(outcome => outcome.status)).toEqual(['fulfilled', 'fulfilled'])
+    const backups = (await readdir(dirname(path))).filter(file => file.startsWith('control-plane.sqlite.v2.backup-'))
+    expect(backups).toHaveLength(2)
   })
 
   it('lets concurrent hosts create a fresh store', async () => {

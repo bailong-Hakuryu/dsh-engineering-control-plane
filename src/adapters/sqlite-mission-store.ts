@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { mkdir, open } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { backup, DatabaseSync, type StatementSync } from 'node:sqlite'
@@ -310,9 +311,10 @@ function preflightExistingDatabase(path: string): void {
   }
 }
 
+/** A per-host backup name, so hosts that migrate in the same millisecond never share one. */
 function backupPath(path: string, version: number): string {
   const timestamp = new Date().toISOString().replaceAll(/[:.]/gu, '-')
-  return `${path}.v${version}.backup-${timestamp}`
+  return `${path}.v${version}.backup-${timestamp}-${randomUUID().slice(0, 8)}`
 }
 
 /** Upgrade a schema 1 or 2 Store inside the caller's write transaction. */
