@@ -315,80 +315,85 @@ function backupPath(path: string, version: number): string {
   return `${path}.v${version}.backup-${timestamp}`
 }
 
+/** Upgrade a schema 1 or 2 Store inside the caller's write transaction. */
+function migrateLegacyStore(db: DatabaseSync, path: string, onDisk: number): void {
+  const applicationId = integerField(db.prepare('PRAGMA application_id').get(), 'application_id')
+  if (applicationId !== MISSION_STORE_APPLICATION_ID) {
+    throw new MissionStoreFormatError('corrupt_store', `Mission database at "${path}" has a foreign application id`)
+  }
+  validateSchema(db, path, onDisk)
+  const rows = db.prepare(`
+    SELECT mission_id, canonical_root, revision, status, snapshot_json
+    FROM missions
+    ORDER BY mission_id
+  `).all() as unknown as MissionRow[]
+  const update = db.prepare('UPDATE missions SET snapshot_json = ? WHERE mission_id = ?')
+  const snapshots = rows.map((row) => {
+    const decoded = decodeSnapshot(row, path)
+    if (onDisk !== 1) return decoded
+    const legacy = decoded as MissionSnapshot & { readonly writeLease?: unknown }
+    if (legacy.writeLease !== undefined || typeof legacy.updatedAt !== 'string') {
+      throw new MissionStoreFormatError(
+        'corrupt_store',
+        `Mission '${legacy.missionId}' cannot be migrated from schema 1`,
+      )
+    }
+    const migrated = {
+      ...legacy,
+      writeLease: {
+        fencingToken: 0,
+        releasedAt: legacy.updatedAt,
+      },
+    } satisfies MissionSnapshot
+    update.run(JSON.stringify(migrated), legacy.missionId)
+    return migrated
+  })
+  db.exec(DECISION_MESSAGES_SQL)
+  try {
+    const insert = db.prepare(INSERT_DECISION_MESSAGE_SQL)
+    for (const consumption of decisionMessageConsumptions(snapshots)) insertDecisionMessage(insert, consumption)
+  } catch (error) {
+    throw new MissionStoreFormatError(
+      'corrupt_store',
+      `Mission database at "${path}" cannot backfill its Decision Message consumptions`,
+      { cause: error },
+    )
+  }
+  db.exec(`PRAGMA user_version = ${MISSION_STORE_SCHEMA_VERSION}`)
+}
+
 async function migrateIfRequired(db: DatabaseSync, path: string, onDisk: number): Promise<void> {
   if (onDisk === MISSION_STORE_SCHEMA_VERSION) return
-  if (onDisk === 0) {
-    beginImmediate(db)
-    try {
-      initializeFreshDatabase(db, path)
-      db.exec('COMMIT')
-      return
-    } catch (error) {
-      rollbackQuietly(db)
-      throw error
-    }
-  }
   if (onDisk > MISSION_STORE_SCHEMA_VERSION) {
     throw new MissionStoreFormatError(
       'unsupported_format',
       `Mission database at "${path}" has schema ${onDisk}; this build supports ${MISSION_STORE_SCHEMA_VERSION}`,
     )
   }
-
-  await backup(db, backupPath(path, onDisk))
-  if (onDisk !== 1 && onDisk !== 2) {
+  if (onDisk !== 0 && onDisk !== 1 && onDisk !== 2) {
     throw new MissionStoreFormatError(
       'unsupported_format',
       `Mission database migration from schema ${onDisk} is not available in this build`,
     )
   }
-  const applicationId = integerField(db.prepare('PRAGMA application_id').get(), 'application_id')
-  if (applicationId !== MISSION_STORE_APPLICATION_ID) {
-    throw new MissionStoreFormatError('corrupt_store', `Mission database at "${path}" has a foreign application id`)
-  }
-  validateSchema(db, path, onDisk)
+
+  if (onDisk !== 0) await backup(db, backupPath(path, onDisk))
   beginImmediate(db)
   try {
-    const rows = db.prepare(`
-      SELECT mission_id, canonical_root, revision, status, snapshot_json
-      FROM missions
-      ORDER BY mission_id
-    `).all() as unknown as MissionRow[]
-    const update = db.prepare('UPDATE missions SET snapshot_json = ? WHERE mission_id = ?')
-    const snapshots = rows.map((row) => {
-      const decoded = decodeSnapshot(row, path)
-      if (onDisk !== 1) return decoded
-      const legacy = decoded as MissionSnapshot & { readonly writeLease?: unknown }
-      if (legacy.writeLease !== undefined || typeof legacy.updatedAt !== 'string') {
-        throw new MissionStoreFormatError(
-          'corrupt_store',
-          `Mission '${legacy.missionId}' cannot be migrated from schema 1`,
-        )
-      }
-      const migrated = {
-        ...legacy,
-        writeLease: {
-          fencingToken: 0,
-          releasedAt: legacy.updatedAt,
-        },
-      } satisfies MissionSnapshot
-      update.run(JSON.stringify(migrated), legacy.missionId)
-      return migrated
-    })
-    let consumptions: readonly DecisionMessageConsumption[]
-    try {
-      consumptions = decisionMessageConsumptions(snapshots)
-    } catch (error) {
+    // Another host may have created or migrated the Store while this one waited for the lock.
+    const locked = integerField(db.prepare('PRAGMA user_version').get(), 'user_version')
+    if (locked === MISSION_STORE_SCHEMA_VERSION) {
+      db.exec('COMMIT')
+      return
+    }
+    if (locked !== onDisk) {
       throw new MissionStoreFormatError(
         'corrupt_store',
-        `Mission database at "${path}" has conflicting Decision Message consumptions`,
-        { cause: error },
+        `Mission database at "${path}" changed from schema ${onDisk} to ${locked} during migration`,
       )
     }
-    db.exec(DECISION_MESSAGES_SQL)
-    const insert = db.prepare(INSERT_DECISION_MESSAGE_SQL)
-    for (const consumption of consumptions) insertDecisionMessage(insert, consumption)
-    db.exec(`PRAGMA user_version = ${MISSION_STORE_SCHEMA_VERSION}`)
+    if (onDisk === 0) initializeFreshDatabase(db, path)
+    else migrateLegacyStore(db, path, onDisk)
     db.exec('COMMIT')
   } catch (error) {
     rollbackQuietly(db)

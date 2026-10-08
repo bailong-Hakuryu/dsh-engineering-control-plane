@@ -419,7 +419,10 @@ describe('SqliteMissionStore', () => {
     tamper.prepare('UPDATE missions SET snapshot_json = ? WHERE mission_id = ?').run(reused, missionB)
     tamper.close()
 
-    await expect(openSqliteMissionStore({ path })).rejects.toMatchObject({ code: 'corrupt_store' })
+    await expect(openSqliteMissionStore({ path })).rejects.toMatchObject({
+      code: 'corrupt_store',
+      cause: { message: expect.stringMatching(/more than one Mission/) },
+    })
 
     const files = await readdir(dirname(path))
     expect(files.some(file => file.startsWith('control-plane.sqlite.v2.backup-'))).toBe(true)
@@ -430,5 +433,60 @@ describe('SqliteMissionStore', () => {
       readonly snapshot_json: string
     }).snapshot_json).toBe(reused)
     db.close()
+  })
+
+  it('rolls back the created table when a backfilled record cannot be stored', async () => {
+    const path = await temporaryDatabase()
+    const original = await openSqliteMissionStore({ path })
+    const kernel = decisionKernel(original, 'mission-a')
+    const missionA = await startBlockedOnDecision(kernel, repositoryA, { idempotencyKey: 'start-a' })
+    await decideAll(kernel, repositoryA, missionA, 'message-a')
+    await original.close()
+    downgradeToSchema2(path)
+    const tamper = new DatabaseSync(path)
+    const row = tamper.prepare('SELECT snapshot_json FROM missions WHERE mission_id = ?').get(missionA) as {
+      readonly snapshot_json: string
+    }
+    const snapshot = JSON.parse(row.snapshot_json) as {
+      designLedger: { resolutions: { authority: { missionRevision: number } }[] }
+    }
+    for (const resolution of snapshot.designLedger.resolutions) resolution.authority.missionRevision = 1.5
+    tamper.prepare('UPDATE missions SET snapshot_json = ? WHERE mission_id = ?').run(JSON.stringify(snapshot), missionA)
+    tamper.close()
+
+    await expect(openSqliteMissionStore({ path })).rejects.toMatchObject({ code: 'corrupt_store' })
+
+    const db = new DatabaseSync(path, { readOnly: true })
+    expect(db.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 2 })
+    expect(db.prepare("SELECT name FROM sqlite_schema WHERE name = 'decision_messages'").all()).toEqual([])
+    db.close()
+  })
+
+  it('lets concurrent hosts open a v2 store while one of them migrates it', async () => {
+    const path = await temporaryDatabase()
+    const original = await openSqliteMissionStore({ path })
+    const kernel = decisionKernel(original, 'mission-a')
+    const missionA = await startBlockedOnDecision(kernel, repositoryA, { idempotencyKey: 'start-a' })
+    await decideAll(kernel, repositoryA, missionA, 'message-a')
+    await original.close()
+    downgradeToSchema2(path)
+
+    const opened = await Promise.allSettled([openSqliteMissionStore({ path }), openSqliteMissionStore({ path })])
+    for (const outcome of opened) if (outcome.status === 'fulfilled') await outcome.value.close()
+
+    expect(opened.map(outcome => outcome.status)).toEqual(['fulfilled', 'fulfilled'])
+    const db = new DatabaseSync(path, { readOnly: true })
+    expect(db.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 3 })
+    expect(db.prepare('SELECT message_id FROM decision_messages').all()).toEqual([{ message_id: 'message-a' }])
+    db.close()
+  })
+
+  it('lets concurrent hosts create a fresh store', async () => {
+    const path = await temporaryDatabase()
+
+    const opened = await Promise.allSettled([openSqliteMissionStore({ path }), openSqliteMissionStore({ path })])
+    for (const outcome of opened) if (outcome.status === 'fulfilled') await outcome.value.close()
+
+    expect(opened.map(outcome => outcome.status)).toEqual(['fulfilled', 'fulfilled'])
   })
 })
