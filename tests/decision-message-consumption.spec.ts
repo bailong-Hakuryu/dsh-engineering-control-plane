@@ -1,16 +1,30 @@
 import { describe, expect, it } from 'vitest'
 import {
+  createControlPlaneKernel,
+  createInMemoryMissionStore,
   decisionMessageConsumption,
   decisionMessageConsumptions,
   ledgerDecisionMessageConsumptions,
   sameDecisionMessageConsumption,
   type DecisionAuthority,
+  type DecisionMessageConsumption,
   type MissionId,
   type MissionSnapshot,
+  type MissionStore,
 } from '../src/kernel/index.ts'
-
-const DECIDED_AT = '2026-10-08T09:00:00.000Z'
-const MESSAGE_DIGEST = `sha256:${'9'.repeat(64)}`
+import {
+  DECIDED_AT,
+  MESSAGE_DIGEST,
+  decideAll,
+  deciderAuthority,
+  decisionAuthorityFor,
+  designPolicy,
+  missionIds,
+  rangeDecision,
+  repositoryAt,
+  scopeDecision,
+  startBlockedOnDecision,
+} from './fixtures/design-decision.ts'
 
 describe('Decision Message consumption derivation', () => {
   const authority: DecisionAuthority = {
@@ -100,5 +114,177 @@ describe('Decision Message consumption derivation', () => {
       .toBe(false)
     expect(sameDecisionMessageConsumption(consumption, { ...consumption, missionId: 'mission-b' as MissionId }))
       .toBe(false)
+  })
+})
+
+const repositoryA = repositoryAt('D:/consumption-a')
+const repositoryB = repositoryAt('D:/consumption-b')
+
+interface OpenedStore {
+  readonly store: MissionStore
+  readonly close: () => Promise<void>
+}
+
+const storeFactories: [string, () => Promise<OpenedStore>][] = [
+  ['in-memory', async () => ({ store: createInMemoryMissionStore(), close: async () => {} })],
+]
+
+function kernelOver(store: MissionStore) {
+  return createControlPlaneKernel({
+    store,
+    nextMissionId: missionIds('mission-a', 'mission-b'),
+    now: () => DECIDED_AT,
+    resolveEffectivePolicy: () => designPolicy,
+  })
+}
+
+describe.each(storeFactories)('%s Store: Decision Message consumption', (_name, open) => {
+  it('refuses a message already used by another Mission without revealing it', async () => {
+    const { store, close } = await open()
+    const kernel = kernelOver(store)
+    const missionA = await startBlockedOnDecision(kernel, repositoryA, { idempotencyKey: 'start-a' })
+    const missionB = await startBlockedOnDecision(kernel, repositoryB, { idempotencyKey: 'start-b' })
+    await expect(decideAll(kernel, repositoryA, missionA, 'message-shared')).resolves.toMatchObject({ status: 'ANALYZING' })
+    const before = await kernel.snapshot(missionB, deciderAuthority(repositoryB))
+
+    const refusal: unknown = await decideAll(kernel, repositoryB, missionB, 'message-shared')
+      .then(() => undefined, (error: unknown) => error)
+
+    expect(refusal).toMatchObject({
+      code: 'decision_authority_denied',
+      message: 'Decision Message was already used',
+      missionId: missionB,
+      currentRevision: before.revision,
+    })
+    expect((refusal as Error).message).not.toContain(missionA)
+    const after = await kernel.snapshot(missionB, deciderAuthority(repositoryB))
+    expect(after.revision).toBe(before.revision)
+    expect(after.designLedger?.resolutions).toEqual([])
+    await expect(decideAll(kernel, repositoryB, missionB, 'message-b')).resolves.toMatchObject({ status: 'ANALYZING' })
+    await close()
+  })
+
+  it('records one consumption for a message that answers several questions', async () => {
+    const { store, close } = await open()
+    const kernel = kernelOver(store)
+    const missionA = await startBlockedOnDecision(kernel, repositoryA, {
+      idempotencyKey: 'start-a',
+      decisions: [scopeDecision, rangeDecision],
+    })
+    const missionB = await startBlockedOnDecision(kernel, repositoryB, { idempotencyKey: 'start-b' })
+
+    await expect(decideAll(kernel, repositoryA, missionA, 'message-two-answers'))
+      .resolves.toMatchObject({ status: 'ANALYZING' })
+
+    const decided = await kernel.snapshot(missionA, deciderAuthority(repositoryA))
+    expect(decided.designLedger?.resolutions.map(resolution => resolution.authority.messageId))
+      .toEqual(['message-two-answers', 'message-two-answers'])
+    await expect(decideAll(kernel, repositoryB, missionB, 'message-two-answers'))
+      .rejects.toMatchObject({ code: 'decision_authority_denied' })
+    await close()
+  })
+
+  it('keeps refusing a retried message within its own Mission', async () => {
+    const { store, close } = await open()
+    const kernel = kernelOver(store)
+    const missionA = await startBlockedOnDecision(kernel, repositoryA, {
+      idempotencyKey: 'start-a',
+      decisions: [scopeDecision, rangeDecision],
+    })
+    const first = await decisionAuthorityFor(kernel, repositoryA, missionA, 'message-retried')
+    await kernel.dispatch({
+      kind: 'decide',
+      missionId: missionA,
+      expectedRevision: first.missionRevision,
+      resolutions: [{ decisionId: 'D1', optionId: 'A' }],
+      authority: first,
+      observedWorkspaceFingerprint: repositoryA.workspaceFingerprint,
+    }, deciderAuthority(repositoryA))
+    const retry = await decisionAuthorityFor(kernel, repositoryA, missionA, 'message-retried')
+
+    await expect(kernel.dispatch({
+      kind: 'decide',
+      missionId: missionA,
+      expectedRevision: retry.missionRevision,
+      resolutions: [{ decisionId: 'D2', optionId: 'A' }],
+      authority: retry,
+      observedWorkspaceFingerprint: repositoryA.workspaceFingerprint,
+    }, deciderAuthority(repositoryA))).rejects.toMatchObject({
+      code: 'decision_authority_denied',
+      message: 'Decision Message was already used',
+    })
+    expect((await kernel.snapshot(missionA, deciderAuthority(repositoryA))).revision).toBe(retry.missionRevision)
+    await close()
+  })
+
+  it('does not consume a message whose decide was refused', async () => {
+    const { store, close } = await open()
+    const kernel = kernelOver(store)
+    const missionA = await startBlockedOnDecision(kernel, repositoryA, { idempotencyKey: 'start-a' })
+    const stale = await decisionAuthorityFor(kernel, repositoryA, missionA, 'message-after-refusal')
+
+    await expect(kernel.dispatch({
+      kind: 'decide',
+      missionId: missionA,
+      expectedRevision: stale.missionRevision,
+      resolutions: [{ decisionId: 'D1', optionId: 'A' }],
+      authority: { ...stale, frontierDigest: `sha256:${'0'.repeat(64)}` },
+      observedWorkspaceFingerprint: repositoryA.workspaceFingerprint,
+    }, deciderAuthority(repositoryA))).rejects.toMatchObject({ code: 'decision_authority_denied' })
+
+    await expect(decideAll(kernel, repositoryA, missionA, 'message-after-refusal'))
+      .resolves.toMatchObject({ status: 'ANALYZING' })
+    await close()
+  })
+})
+
+describe.each(storeFactories)('%s Store: consumption contract', (_name, open) => {
+  it('commits a declared consumption only with its Mission update', async () => {
+    const { store, close } = await open()
+    const kernel = kernelOver(store)
+    const missionId = await startBlockedOnDecision(kernel, repositoryA, { idempotencyKey: 'start-a' })
+    const base = (await store.get(missionId))!
+    const bump = (snapshot: MissionSnapshot): MissionSnapshot => ({ ...snapshot, revision: snapshot.revision + 1 })
+    const consumption = (
+      revision: number,
+      change: Partial<DecisionMessageConsumption> = {},
+    ): DecisionMessageConsumption => ({
+      messageId: 'message-contract',
+      missionId,
+      sessionId: 'session-root',
+      messageDigest: MESSAGE_DIGEST,
+      frontierDigest: `sha256:${'8'.repeat(64)}`,
+      missionRevision: revision,
+      consumedAt: DECIDED_AT,
+      ...change,
+    })
+
+    await expect(store.update(missionId, base.revision, current => ({
+      snapshot: bump(current),
+      consumes: consumption(base.revision - 1),
+    }))).rejects.toThrow(/expected revision/)
+    await expect(store.update(missionId, base.revision, current => ({
+      snapshot: bump(current),
+      consumes: consumption(base.revision, { missionId: 'mission-other' as MissionId }),
+    }))).rejects.toThrow(/updated Mission/)
+    await expect(store.update(missionId, base.revision, () => {
+      throw new Error('callback failed')
+    })).rejects.toThrow('callback failed')
+    await expect(store.update(missionId, base.revision + 1, current => ({
+      snapshot: bump(current),
+      consumes: consumption(base.revision + 1),
+    }))).resolves.toMatchObject({ kind: 'revision_conflict' })
+    expect((await store.get(missionId))?.revision).toBe(base.revision)
+
+    await expect(store.update(missionId, base.revision, current => ({
+      snapshot: bump(current),
+      consumes: consumption(base.revision),
+    }))).resolves.toMatchObject({ kind: 'updated', snapshot: { revision: base.revision + 1 } })
+    await expect(store.update(missionId, base.revision + 1, current => ({
+      snapshot: bump(current),
+      consumes: consumption(base.revision + 1),
+    }))).resolves.toMatchObject({ kind: 'decision_message_consumed', snapshot: { revision: base.revision + 1 } })
+    expect((await store.get(missionId))?.revision).toBe(base.revision + 1)
+    await close()
   })
 })

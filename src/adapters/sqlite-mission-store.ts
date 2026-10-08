@@ -2,10 +2,12 @@ import { mkdir, open } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { backup, DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
-import type {
-  MissionStore,
-  MissionUpdate,
-  StartAcceptance,
+import {
+  resolveMissionChange,
+  type MissionChange,
+  type MissionStore,
+  type MissionUpdate,
+  type StartAcceptance,
 } from '../kernel/memory-store.js'
 import type { MissionId, MissionSnapshot } from '../kernel/types.js'
 
@@ -459,7 +461,7 @@ export class SqliteMissionStore implements MissionStore {
   async update(
     missionId: MissionId,
     expectedRevision: number,
-    update: (current: MissionSnapshot) => MissionSnapshot,
+    update: (current: MissionSnapshot) => MissionSnapshot | MissionChange,
   ): Promise<MissionUpdate> {
     this.ensureOpen()
     beginImmediate(this.db)
@@ -480,7 +482,7 @@ export class SqliteMissionStore implements MissionStore {
         return { kind: 'revision_conflict', snapshot: current }
       }
 
-      const next = update(current)
+      const { snapshot: next } = resolveMissionChange(missionId, expectedRevision, update(current))
       if (next.missionId !== current.missionId || next.revision !== current.revision + 1) {
         throw new Error('Mission update must preserve identity and increment revision exactly once')
       }

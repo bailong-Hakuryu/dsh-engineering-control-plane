@@ -1,4 +1,4 @@
-import type { MissionId, MissionSnapshot } from './types.js'
+import type { DecisionMessageConsumption, MissionId, MissionSnapshot } from './types.js'
 
 /** Result of the atomic Start persistence operation. */
 export type StartAcceptance =
@@ -10,6 +10,29 @@ export type MissionUpdate =
   | { readonly kind: 'updated'; readonly snapshot: MissionSnapshot }
   | { readonly kind: 'not_found' }
   | { readonly kind: 'revision_conflict'; readonly snapshot: MissionSnapshot }
+  | { readonly kind: 'decision_message_consumed'; readonly snapshot: MissionSnapshot }
+
+/** A Mission replacement that also consumes one Decision Message (ADR 0098). */
+export interface MissionChange {
+  readonly snapshot: MissionSnapshot
+  readonly consumes: DecisionMessageConsumption
+}
+
+/**
+ * Separate a replacement from its declared consumption, refusing a consumption
+ * that does not name the updated Mission and its expected revision.
+ */
+export function resolveMissionChange(
+  missionId: MissionId,
+  expectedRevision: number,
+  result: MissionSnapshot | MissionChange,
+): { readonly snapshot: MissionSnapshot; readonly consumes?: DecisionMessageConsumption } {
+  if (!('consumes' in result)) return { snapshot: result }
+  if (result.consumes.missionId !== missionId || result.consumes.missionRevision !== expectedRevision) {
+    throw new Error('A Decision Message consumption must name the updated Mission and its expected revision')
+  }
+  return result
+}
 
 /** Minimal Mission persistence seam exercised by the Kernel. */
 export interface MissionStore {
@@ -40,19 +63,21 @@ export interface MissionStore {
    * Atomically update one Mission when its revision matches.
    * @param missionId - Mission to update.
    * @param expectedRevision - caller-observed revision.
-   * @param update - pure replacement function invoked only after the match.
-   * @returns update, not-found, or conflict facts.
+   * @param update - pure replacement function invoked only after the match; it may
+   *   also declare the Decision Message it consumes.
+   * @returns update, not-found, conflict, or already-consumed facts.
    */
   update(
     missionId: MissionId,
     expectedRevision: number,
-    update: (current: MissionSnapshot) => MissionSnapshot,
+    update: (current: MissionSnapshot) => MissionSnapshot | MissionChange,
   ): Promise<MissionUpdate>
 }
 
 class InMemoryMissionStore implements MissionStore {
   private readonly missions = new Map<string, MissionSnapshot>()
   private readonly starts = new Map<string, MissionId>()
+  private readonly consumed = new Map<string, DecisionMessageConsumption>()
 
   acceptStart(
     idempotencyKey: string,
@@ -87,19 +112,21 @@ class InMemoryMissionStore implements MissionStore {
         || left.missionId.localeCompare(right.missionId)))
   }
 
-  update(
+  async update(
     missionId: MissionId,
     expectedRevision: number,
-    update: (current: MissionSnapshot) => MissionSnapshot,
+    update: (current: MissionSnapshot) => MissionSnapshot | MissionChange,
   ): Promise<MissionUpdate> {
     const current = this.missions.get(missionId)
-    if (current === undefined) return Promise.resolve({ kind: 'not_found' })
-    if (current.revision !== expectedRevision) {
-      return Promise.resolve({ kind: 'revision_conflict', snapshot: current })
+    if (current === undefined) return { kind: 'not_found' }
+    if (current.revision !== expectedRevision) return { kind: 'revision_conflict', snapshot: current }
+    const { snapshot: next, consumes } = resolveMissionChange(missionId, expectedRevision, update(current))
+    if (consumes !== undefined && this.consumed.has(consumes.messageId)) {
+      return { kind: 'decision_message_consumed', snapshot: current }
     }
-    const next = update(current)
     this.missions.set(missionId, next)
-    return Promise.resolve({ kind: 'updated', snapshot: next })
+    if (consumes !== undefined) this.consumed.set(consumes.messageId, consumes)
+    return { kind: 'updated', snapshot: next }
   }
 }
 

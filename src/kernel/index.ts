@@ -6,6 +6,7 @@ import { evaluateGate } from './gate.js'
 import {
   DESIGN_CLOSURE_CONFIRM,
   DESIGN_CLOSURE_REVISIT,
+  decisionMessageConsumption,
   designBudgetViolation,
   designClosed,
   designFrontier,
@@ -112,7 +113,7 @@ export {
 } from './design-ledger.js'
 export type { DesignStep } from './design-ledger.js'
 export type * from './types.js'
-export type { MissionStore } from './memory-store.js'
+export type { MissionChange, MissionStore, MissionUpdate } from './memory-store.js'
 
 /** Construction dependencies hidden behind the ControlPlaneKernel Interface. */
 export interface ControlPlaneKernelOptions {
@@ -457,6 +458,13 @@ function updateError(
 ): never {
   if (result.kind === 'not_found') {
     throw new MissionError('mission_not_found', `Mission '${missionId}' was not found`)
+  }
+  if (result.kind === 'decision_message_consumed') {
+    throw new MissionError('decision_authority_denied', 'Decision Message was already used', {
+      missionId: result.snapshot.missionId,
+      status: result.snapshot.status,
+      currentRevision: result.snapshot.revision,
+    })
   }
   throw new MissionError(
     'revision_conflict',
@@ -1668,6 +1676,7 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
             throw deny('accept all resolves exactly the recommended answer of every current question')
           }
           const resolvedAt = options.now()
+          const consumes = decisionMessageConsumption(current.missionId, proof, resolvedAt)
           const resolutions = command.resolutions.map(resolution => ({
             decisionId: resolution.decisionId,
             optionId: resolution.optionId,
@@ -1703,11 +1712,14 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
           const remaining = frontier.length - chosen.size
           if (remaining > 0) {
             return {
-              ...decided,
-              blocked: {
-                ...blocked,
-                reason: { code: 'design_decision_required' as const, detail: `${remaining} design decision(s) await the user` },
+              snapshot: {
+                ...decided,
+                blocked: {
+                  ...blocked,
+                  reason: { code: 'design_decision_required' as const, detail: `${remaining} design decision(s) await the user` },
+                },
               },
+              consumes,
             }
           }
           if (
@@ -1715,22 +1727,28 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
             && command.observedWorkspaceFingerprint !== blocked.workspaceFingerprint
           ) {
             return {
-              ...decided,
-              blocked: {
-                ...blocked,
-                reason: {
-                  code: 'workspace_changed' as const,
-                  detail: 'The workspace changed while the Mission waited for design decisions',
+              snapshot: {
+                ...decided,
+                blocked: {
+                  ...blocked,
+                  reason: {
+                    code: 'workspace_changed' as const,
+                    detail: 'The workspace changed while the Mission waited for design decisions',
+                  },
+                  blockedAt: resolvedAt,
                 },
-                blockedAt: resolvedAt,
               },
+              consumes,
             }
           }
           const { blocked: _answered, ...unblocked } = decided
           return {
-            ...unblocked,
-            status: blocked.resumeStatus,
-            writeLease: activateWriteLease(current, authority, resolvedAt),
+            snapshot: {
+              ...unblocked,
+              status: blocked.resumeStatus,
+              writeLease: activateWriteLease(current, authority, resolvedAt),
+            },
+            consumes,
           }
         })
         if (result.kind !== 'updated') return updateError(result, command.missionId)
