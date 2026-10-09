@@ -21,14 +21,17 @@ All notable changes to this project are documented in this file.
   a Store written for 0.2.2 no longer type-checks. A custom Store must record
   the consumption in the same transaction as the Mission write and return
   `decision_message_consumed` for a message ID it already holds;
-  `resolveMissionChange` separates a declared consumption from the snapshot.
+  `resolveMissionChange` separates a declared consumption from the snapshot
+  and refuses a replacement that changes the Mission or does not advance
+  exactly one revision, in every Store.
   A snapshot that merely carries a `consumes` key is still treated as a
   snapshot. The kernel also exports `inspectLedgerDecisionMessages`.
 - `dsh-control-plane doctor` compares the consumption records with every
   Design Ledger and reports missing, mismatched, and orphan records. The
   report gains `decisionMessages.consumed`, and issues may carry `messageId`
   and `relatedMissionId`. A message that conflicts within one Ledger is
-  reported once. Before a schema 1 or 2 Store is migrated, the doctor still
+  reported once, together with any reuse by another Mission. The doctor reads
+  a running host's newest commits from the WAL instead of the last checkpoint. Before a schema 1 or 2 Store is migrated, the doctor still
   reports that it requires migration and also names each
   `decision_message_migration_conflict`, or the corruption, that would make
   the migration refuse it.

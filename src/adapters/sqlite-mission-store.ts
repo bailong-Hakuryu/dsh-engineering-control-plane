@@ -181,12 +181,12 @@ const SCHEMA_SQL_BY_VERSION: ReadonlyMap<number, string> = new Map([
 const canonicalSchemas = new Map<number, readonly unknown[]>()
 
 /** The normalized schema of one on-disk version; an unknown version is unsupported. */
-function expectedSchema(version: number): readonly unknown[] {
+function expectedSchema(version: number, path: string): readonly unknown[] {
   let schema = canonicalSchemas.get(version)
   if (schema === undefined) {
     const sql = SCHEMA_SQL_BY_VERSION.get(version)
     if (sql === undefined) {
-      throw new MissionStoreFormatError('unsupported_format', `Mission database schema ${version} is not known to this build`)
+      throw new MissionStoreFormatError('unsupported_format', `Mission database at "${path}" has schema ${version}, which this build does not know`)
     }
     const reference = new DatabaseSync(':memory:')
     try {
@@ -202,7 +202,7 @@ function expectedSchema(version: number): readonly unknown[] {
 
 function validateSchema(db: DatabaseSync, path: string, version = MISSION_STORE_SCHEMA_VERSION): void {
   const actual = JSON.stringify(normalizedSchema(db))
-  const expected = JSON.stringify(expectedSchema(version))
+  const expected = JSON.stringify(expectedSchema(version, path))
   if (actual !== expected) {
     throw new MissionStoreFormatError(
       'corrupt_store',
