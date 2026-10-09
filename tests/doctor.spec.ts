@@ -541,6 +541,40 @@ describe('read-only control-plane doctor', () => {
     })
   })
 
+  it('reports reuse by another Mission even when the first Ledger conflicts on the message', async () => {
+    const { home, path, missionA, missionB } = await twoDecidedMissionsHome()
+    rewriteResolutions(path, missionB, (resolutions, snapshots) => [
+      ...resolutions,
+      ...snapshots.get(missionA)!.designLedger.resolutions,
+    ])
+    rewriteResolutions(path, missionA, resolutions => [
+      ...resolutions,
+      ...resolutions.map(resolution => ({
+        ...resolution,
+        authority: { ...resolution.authority, sessionId: 'session-other' },
+      })),
+    ])
+
+    await expect(inspectControlPlane({ dshHome: home })).resolves.toMatchObject({
+      ok: false,
+      issues: [
+        {
+          code: 'decision_message_consumption_mismatch',
+          detail: 'Resolutions of one Decision Message disagree within the Mission Ledger.',
+          missionId: missionA,
+          messageId: 'message-doctor-a',
+        },
+        {
+          code: 'decision_message_consumption_mismatch',
+          detail: 'One Decision Message resolves questions in more than one Mission.',
+          missionId: missionB,
+          relatedMissionId: missionA,
+          messageId: 'message-doctor-a',
+        },
+      ],
+    })
+  })
+
   it('reports a duplicated message once even when its record names the second Mission', async () => {
     const { home, path, missionA, missionB } = await twoDecidedMissionsHome()
     rewriteResolutions(path, missionB, (resolutions, snapshots) => [

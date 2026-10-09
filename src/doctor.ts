@@ -93,6 +93,22 @@ function walkLedgers(snapshots: readonly MissionSnapshot[], code: string, prefix
   const expected = new Map<string, DecisionMessageConsumption>()
   const unverifiable = new Set<string>()
   const unreadableMissions = new Set<string>()
+  // The first Mission whose Ledger resolves each message, consistently or not.
+  const owners = new Map<string, string>()
+  const reportReuse = (messageId: string, missionId: string): boolean => {
+    const owner = owners.get(messageId)
+    if (owner === undefined) owners.set(messageId, missionId)
+    if (owner === undefined || owner === missionId) return false
+    issues.push({
+      code,
+      detail: `${prefix}One Decision Message resolves questions in more than one Mission.`,
+      missionId,
+      relatedMissionId: owner,
+      messageId,
+    })
+    unverifiable.add(messageId)
+    return true
+  }
   for (const snapshot of snapshots) {
     let ledger: LedgerDecisionMessages
     try {
@@ -114,21 +130,12 @@ function walkLedgers(snapshots: readonly MissionSnapshot[], code: string, prefix
         messageId,
       })
       unverifiable.add(messageId)
+      reportReuse(messageId, snapshot.missionId)
     }
     for (const consumption of ledger.consumptions) {
-      const first = expected.get(consumption.messageId)
-      if (first === undefined) {
+      if (!reportReuse(consumption.messageId, consumption.missionId)) {
         expected.set(consumption.messageId, consumption)
-        continue
       }
-      issues.push({
-        code,
-        detail: `${prefix}One Decision Message resolves questions in more than one Mission.`,
-        missionId: consumption.missionId,
-        relatedMissionId: first.missionId,
-        messageId: consumption.messageId,
-      })
-      unverifiable.add(consumption.messageId)
     }
   }
   return { expected, unverifiable, unreadableMissions, issues }
