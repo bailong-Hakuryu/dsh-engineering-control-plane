@@ -579,9 +579,6 @@ export class SqliteMissionStore implements MissionStore {
       }
 
       const { snapshot: next, consumes } = resolveMissionChange(missionId, expectedRevision, update(current))
-      if (next.missionId !== current.missionId || next.revision !== current.revision + 1) {
-        throw new Error('Mission update must preserve identity and increment revision exactly once')
-      }
       if (consumes !== undefined) {
         const consumed = this.db.prepare('SELECT 1 AS consumed FROM decision_messages WHERE message_id = ?')
           .get(consumes.messageId)

@@ -32,19 +32,26 @@ function isMissionChange(result: MissionSnapshot | MissionChange): result is Mis
 }
 
 /**
- * Separate a replacement from its declared consumption, refusing a consumption
- * that does not name the updated Mission and its expected revision.
+ * Separate a replacement from its declared consumption. Every Store refuses a
+ * replacement that changes the Mission or does not advance exactly one
+ * revision (which also rejects a change whose marker was lost in a copy), and
+ * a consumption that does not name the updated Mission and its expected revision.
  */
 export function resolveMissionChange(
   missionId: MissionId,
   expectedRevision: number,
   result: MissionSnapshot | MissionChange,
 ): { readonly snapshot: MissionSnapshot; readonly consumes?: DecisionMessageConsumption } {
-  if (!isMissionChange(result)) return { snapshot: result }
-  if (result.consumes.missionId !== missionId || result.consumes.missionRevision !== expectedRevision) {
+  const change = isMissionChange(result) ? result : undefined
+  const snapshot = change?.snapshot ?? result as MissionSnapshot
+  if (snapshot.missionId !== missionId || snapshot.revision !== expectedRevision + 1) {
+    throw new Error('Mission update must preserve identity and increment revision exactly once')
+  }
+  if (change === undefined) return { snapshot }
+  if (change.consumes.missionId !== missionId || change.consumes.missionRevision !== expectedRevision) {
     throw new Error('A Decision Message consumption must name the updated Mission and its expected revision')
   }
-  return result
+  return change
 }
 
 /** Minimal Mission persistence seam exercised by the Kernel. */

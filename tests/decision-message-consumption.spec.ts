@@ -377,6 +377,27 @@ describe.each(storeFactories)('%s Store: consumption contract', (_name, open) =>
     await close()
   })
 
+  it('refuses a replacement that changes the Mission, skips a revision, or lost its change marker', async () => {
+    const { store, close } = await open()
+    const kernel = kernelOver(store)
+    const missionId = await startBlockedOnDecision(kernel, repositoryA, { idempotencyKey: 'start-a' })
+    const base = (await store.get(missionId))!
+    const bump = (snapshot: MissionSnapshot): MissionSnapshot => ({ ...snapshot, revision: snapshot.revision + 1 })
+    const identity = /preserve identity and increment revision exactly once/
+
+    await expect(store.update(missionId, base.revision, current => ({ ...current, revision: current.revision + 2 })))
+      .rejects.toThrow(identity)
+    await expect(store.update(missionId, base.revision, current => ({
+      ...bump(current),
+      missionId: 'mission-other' as MissionId,
+    }))).rejects.toThrow(identity)
+    await expect(store.update(missionId, base.revision, current => (
+      structuredClone(missionChange(bump(current), {} as DecisionMessageConsumption)) as unknown as MissionSnapshot
+    ))).rejects.toThrow(identity)
+    expect((await store.get(missionId))?.revision).toBe(base.revision)
+    await close()
+  })
+
   it('treats a snapshot that carries a consumes key as a snapshot', async () => {
     const { store, close } = await open()
     const kernel = kernelOver(store)
