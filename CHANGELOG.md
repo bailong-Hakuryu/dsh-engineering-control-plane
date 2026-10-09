@@ -10,17 +10,27 @@ All notable changes to this project are documented in this file.
   transaction as the answer. Reuse for another Mission is refused with
   `decision_authority_denied` without revealing that Mission.
 - The Mission Store moves to SQLite schema 3. Opening a schema 1 or 2 Store
-  backs it up, then backfills one record per answered message under the write
-  lock, so hosts that start together open it safely. A message answered in
-  two Missions counts as corruption: migration rolls back and the plugin stays
-  in Safe Mode. The upgrade is one-way; 0.2.2 cannot open a schema 3 Store
-  until the backup is restored.
-- `MissionStore.update` callbacks may now return `{ snapshot, consumes }`.
-  A custom Store must record `consumes` in the same transaction as the Mission
-  write and return `decision_message_consumed` for a message ID it already
-  holds; storing the returned object as the Mission is wrong.
+  writes its own backup, then backfills one record per answered message under
+  the write lock, so hosts that start together open it safely. A message
+  answered in two Missions, or answered inconsistently within one Mission,
+  counts as corruption: migration rolls back and the plugin stays in Safe
+  Mode. The upgrade is one-way; 0.2.2 cannot open a schema 3 Store, and
+  restoring the backup discards every change made after the upgrade.
+- `MissionStore.update` is now declared as a property whose callback may
+  return a `MissionChange` built with `missionChange(snapshot, consumes)`, so
+  a Store written for 0.2.2 no longer type-checks. A custom Store must record
+  the consumption in the same transaction as the Mission write and return
+  `decision_message_consumed` for a message ID it already holds. A snapshot
+  that merely carries a `consumes` key is still treated as a snapshot.
 - `dsh-control-plane doctor` compares the consumption records with every
-  Design Ledger and reports missing, mismatched, and orphan records.
+  Design Ledger and reports missing, mismatched, and orphan records. The
+  report gains `decisionMessages.consumed`, and issues may carry `messageId`
+  and `relatedMissionId`. A message that conflicts within one Ledger is
+  reported once. Before a schema 1 or 2 Store is migrated, the doctor still
+  reports that it requires migration and also names each
+  `decision_message_migration_conflict` that would make the migration refuse it.
+- Entering read-only Safe Mode now logs its reason (Store error code, message,
+  and cause) at error level.
 - Admit DeepSeek Harness `0.2.0-rc.2`, npm `latest` since 2026-09-29, into
   the exact peer disjunction. It ships the same Cordis graph as 0.2.0-rc.1,
   and its matrix lanes failed only the fail-closed version admission.
