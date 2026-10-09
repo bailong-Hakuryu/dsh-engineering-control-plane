@@ -11,7 +11,11 @@ import {
 import { GitRepositoryAdapter } from './adapters/git-repository.js'
 import { HarnessCommandExecutor } from './adapters/harness-command-executor.js'
 import { HarnessRoleExecutor, type HarnessRolePolicy } from './adapters/harness-role-executor.js'
-import { openSqliteMissionStore, type SqliteMissionStore } from './adapters/sqlite-mission-store.js'
+import {
+  MissionStoreFormatError,
+  openSqliteMissionStore,
+  type SqliteMissionStore,
+} from './adapters/sqlite-mission-store.js'
 import { VerificationAdapter, type VerificationProfile } from './adapters/verification.js'
 import { AssuranceProviderRegistry } from './assurance-provider/registry.js'
 import { AssuranceProviderInvocationCoordinator } from './assurance-provider/invocation-coordinator.js'
@@ -127,6 +131,13 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** The local operator diagnostic for a startup failure: Store error code, message, and cause. */
+function safeModeReason(error: unknown): string {
+  const code = error instanceof MissionStoreFormatError ? `${error.code}: ` : ''
+  const cause = error instanceof Error && error.cause !== undefined ? ` (cause: ${errorMessage(error.cause)})` : ''
+  return `${code}${errorMessage(error)}${cause}`
+}
+
 function callingCwd(agent: Agent): string {
   const cwd = agent.session.header.cwd
   if (cwd === undefined) throw new Error('Mission tools require a calling Agent Session with an absolute cwd')
@@ -207,8 +218,10 @@ export class EngineeringControlPlane extends Service {
         this.lifecycleState = 'READY'
         return { kind: 'READY', runtime }
       },
-      () => {
+      (error: unknown) => {
         this.lifecycleState = 'READ_ONLY_SAFE'
+        // Error level: cordis drops warn below its default threshold, and Safe Mode refuses every Mission.
+        this.ctx.logger.error(`engineering control plane entered read-only Safe Mode: ${safeModeReason(error)}`)
         return { kind: 'READ_ONLY_SAFE' }
       },
     )

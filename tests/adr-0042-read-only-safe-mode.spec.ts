@@ -85,6 +85,14 @@ describe('ADR 0042: startup failures enter read-only Safe Mode', () => {
       const service = ctx.engineeringControlPlane
       const unavailable = { code: 'CONTROL_PLANE_UNAVAILABLE' }
       await expect(service.whenReady()).rejects.toMatchObject(unavailable)
+      expect(ctx.logger.buffer.some(message => (
+        message.type === 'error'
+        && message.args.some(argument => (
+          typeof argument === 'string'
+          && argument.includes('read-only Safe Mode')
+          && argument.includes('corrupt_store')
+        ))
+      ))).toBe(true)
 
       const agent = {
         id: 'agent-safe-mode-fixture',
