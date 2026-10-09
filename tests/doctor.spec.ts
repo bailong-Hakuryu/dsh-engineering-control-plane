@@ -356,6 +356,39 @@ describe('read-only control-plane doctor', () => {
     })
   })
 
+  it('reads a live store whose newest commits are still in its WAL', async () => {
+    const home = await temporaryHome()
+    const path = join(home, 'control-plane', 'control-plane.sqlite')
+    const store = await openSqliteMissionStore({ path })
+    try {
+      const kernel = createControlPlaneKernel({
+        store,
+        nextMissionId: () => 'mission-doctor-live',
+        now: () => DECIDED_AT,
+        resolveEffectivePolicy: () => policy,
+      })
+      await kernel.dispatch({
+        kind: 'start',
+        idempotencyKey: 'doctor-live-start',
+        input: { objective: 'Stay visible to the doctor while the host runs' },
+      }, authority)
+      const entries = (await readdir(join(home, 'control-plane'))).sort()
+      expect(entries).toContain('control-plane.sqlite-wal')
+      const before = await readFile(path)
+
+      await expect(inspectControlPlane({ dshHome: home })).resolves.toMatchObject({
+        ok: true,
+        database: { schemaVersion: 3 },
+        missions: { total: 1 },
+        issues: [],
+      })
+      expect((await readdir(join(home, 'control-plane'))).sort()).toEqual(entries)
+      expect(digest(await readFile(path))).toBe(digest(before))
+    } finally {
+      await store.close()
+    }
+  })
+
   async function decidedHome(): Promise<{ readonly home: string; readonly path: string; readonly missionId: MissionId }> {
     const home = await temporaryHome()
     const path = join(home, 'control-plane', 'control-plane.sqlite')

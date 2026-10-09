@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { mkdir, open } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { backup, DatabaseSync, type StatementSync } from 'node:sqlite'
@@ -654,12 +655,32 @@ export interface LegacySqliteMissionStoreInspection {
   readonly snapshots: readonly MissionSnapshot[]
 }
 
+/**
+ * Open a Store for inspection without writing it. A running host's newest
+ * commits may still be in the WAL, which an immutable open ignores, so a Store
+ * with a WAL file is read through SQLite read-only. If that is impossible (for
+ * example the shared-memory file is missing), the immutable view is used.
+ */
+function openForInspection(actual: string): DatabaseSync {
+  if (existsSync(`${actual}-wal`)) {
+    let live: DatabaseSync | undefined
+    try {
+      live = new DatabaseSync(actual, { readOnly: true })
+      live.prepare('PRAGMA user_version').get()
+      return live
+    } catch {
+      live?.close()
+    }
+  }
+  const immutableUrl = pathToFileURL(actual)
+  immutableUrl.searchParams.set('immutable', '1')
+  return new DatabaseSync(immutableUrl.href, { readOnly: true })
+}
+
 /** Open a schema 1 or 2 Store read-only, validated against its own schema, so the doctor can diagnose it. */
 export function inspectLegacySqliteMissionStore(path: string): LegacySqliteMissionStoreInspection {
   const actual = resolve(path)
-  const immutableUrl = pathToFileURL(actual)
-  immutableUrl.searchParams.set('immutable', '1')
-  const db = new DatabaseSync(immutableUrl.href, { readOnly: true })
+  const db = openForInspection(actual)
   try {
     const integrity = db.prepare('PRAGMA quick_check').get() as { quick_check?: unknown } | undefined
     if (integrity?.quick_check !== 'ok') {
@@ -688,9 +709,7 @@ export function inspectLegacySqliteMissionStore(path: string): LegacySqliteMissi
 /** Open an existing database read-only and validate its complete current format. */
 export function inspectSqliteMissionStore(path: string): SqliteMissionStoreInspection {
   const actual = resolve(path)
-  const immutableUrl = pathToFileURL(actual)
-  immutableUrl.searchParams.set('immutable', '1')
-  const db = new DatabaseSync(immutableUrl.href, { readOnly: true })
+  const db = openForInspection(actual)
   try {
     const integrity = db.prepare('PRAGMA quick_check').get() as { quick_check?: unknown } | undefined
     const quickCheck = typeof integrity?.quick_check === 'string' ? integrity.quick_check : 'invalid-result'
