@@ -1,4 +1,4 @@
-import { createInMemoryMissionStore } from './memory-store.js'
+import { createInMemoryMissionStore, missionChange } from './memory-store.js'
 import type { MissionStore } from './memory-store.js'
 import { MissionError } from './errors.js'
 import { isMissionPhase, mayAdvance } from './state-machine.js'
@@ -96,7 +96,7 @@ const ASSURANCE_ELIGIBILITY_FAILURE_CODES = new Set<AssuranceEligibilityFailureC
   'evidence_missing',
 ])
 
-export { createInMemoryMissionStore }
+export { createInMemoryMissionStore, missionChange }
 export { MissionError }
 export {
   decisionMessageConsumption,
@@ -1711,45 +1711,36 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
           }
           const remaining = frontier.length - chosen.size
           if (remaining > 0) {
-            return {
-              snapshot: {
-                ...decided,
-                blocked: {
-                  ...blocked,
-                  reason: { code: 'design_decision_required' as const, detail: `${remaining} design decision(s) await the user` },
-                },
+            return missionChange({
+              ...decided,
+              blocked: {
+                ...blocked,
+                reason: { code: 'design_decision_required' as const, detail: `${remaining} design decision(s) await the user` },
               },
-              consumes,
-            }
+            }, consumes)
           }
           if (
             blocked.workspaceFingerprint !== undefined
             && command.observedWorkspaceFingerprint !== blocked.workspaceFingerprint
           ) {
-            return {
-              snapshot: {
-                ...decided,
-                blocked: {
-                  ...blocked,
-                  reason: {
-                    code: 'workspace_changed' as const,
-                    detail: 'The workspace changed while the Mission waited for design decisions',
-                  },
-                  blockedAt: resolvedAt,
+            return missionChange({
+              ...decided,
+              blocked: {
+                ...blocked,
+                reason: {
+                  code: 'workspace_changed' as const,
+                  detail: 'The workspace changed while the Mission waited for design decisions',
                 },
+                blockedAt: resolvedAt,
               },
-              consumes,
-            }
+            }, consumes)
           }
           const { blocked: _answered, ...unblocked } = decided
-          return {
-            snapshot: {
-              ...unblocked,
-              status: blocked.resumeStatus,
-              writeLease: activateWriteLease(current, authority, resolvedAt),
-            },
-            consumes,
-          }
+          return missionChange({
+            ...unblocked,
+            status: blocked.resumeStatus,
+            writeLease: activateWriteLease(current, authority, resolvedAt),
+          }, consumes)
         })
         if (result.kind !== 'updated') return updateError(result, command.missionId)
         return receipt(result.snapshot)

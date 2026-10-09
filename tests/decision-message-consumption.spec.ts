@@ -8,6 +8,7 @@ import {
   createControlPlaneKernel,
   createInMemoryMissionStore,
   decisionMessageConsumption,
+  missionChange,
   decisionMessageConsumptions,
   ledgerDecisionMessageConsumptions,
   sameDecisionMessageConsumption,
@@ -16,6 +17,7 @@ import {
   type MissionId,
   type MissionSnapshot,
   type MissionStore,
+  type MissionUpdate,
 } from '../src/kernel/index.ts'
 import {
   DECIDED_AT,
@@ -338,33 +340,67 @@ describe.each(storeFactories)('%s Store: consumption contract', (_name, open) =>
       ...change,
     })
 
-    await expect(store.update(missionId, base.revision, current => ({
-      snapshot: bump(current),
-      consumes: consumption(base.revision - 1),
-    }))).rejects.toThrow(/expected revision/)
-    await expect(store.update(missionId, base.revision, current => ({
-      snapshot: bump(current),
-      consumes: consumption(base.revision, { missionId: 'mission-other' as MissionId }),
-    }))).rejects.toThrow(/updated Mission/)
+    await expect(store.update(missionId, base.revision, current => (
+      missionChange(bump(current), consumption(base.revision - 1))
+    ))).rejects.toThrow(/expected revision/)
+    await expect(store.update(missionId, base.revision, current => (
+      missionChange(bump(current), consumption(base.revision, { missionId: 'mission-other' as MissionId }))
+    ))).rejects.toThrow(/updated Mission/)
     await expect(store.update(missionId, base.revision, () => {
       throw new Error('callback failed')
     })).rejects.toThrow('callback failed')
-    await expect(store.update(missionId, base.revision + 1, current => ({
-      snapshot: bump(current),
-      consumes: consumption(base.revision + 1),
-    }))).resolves.toMatchObject({ kind: 'revision_conflict' })
+    await expect(store.update(missionId, base.revision + 1, current => (
+      missionChange(bump(current), consumption(base.revision + 1))
+    ))).resolves.toMatchObject({ kind: 'revision_conflict' })
     expect((await store.get(missionId))?.revision).toBe(base.revision)
 
-    await expect(store.update(missionId, base.revision, current => ({
-      snapshot: bump(current),
-      consumes: consumption(base.revision),
-    }))).resolves.toMatchObject({ kind: 'updated', snapshot: { revision: base.revision + 1 } })
-    await expect(store.update(missionId, base.revision + 1, current => ({
-      snapshot: bump(current),
-      consumes: consumption(base.revision + 1),
-    }))).resolves.toMatchObject({ kind: 'decision_message_consumed', snapshot: { revision: base.revision + 1 } })
+    await expect(store.update(missionId, base.revision, current => (
+      missionChange(bump(current), consumption(base.revision))
+    ))).resolves.toMatchObject({ kind: 'updated', snapshot: { revision: base.revision + 1 } })
+    await expect(store.update(missionId, base.revision + 1, current => (
+      missionChange(bump(current), consumption(base.revision + 1))
+    ))).resolves.toMatchObject({ kind: 'decision_message_consumed', snapshot: { revision: base.revision + 1 } })
     expect((await store.get(missionId))?.revision).toBe(base.revision + 1)
     await close()
+  })
+
+  it('treats a snapshot that carries a consumes key as a snapshot', async () => {
+    const { store, close } = await open()
+    const kernel = kernelOver(store)
+    const missionId = await startBlockedOnDecision(kernel, repositoryA, { idempotencyKey: 'start-a' })
+    const base = (await store.get(missionId))!
+    const stray = {
+      ...base,
+      revision: base.revision + 1,
+      consumes: { messageId: 'message-stray', missionId: 'mission-other' },
+    } as unknown as MissionSnapshot
+
+    await expect(store.update(missionId, base.revision, () => stray))
+      .resolves.toMatchObject({ kind: 'updated', snapshot: { revision: base.revision + 1 } })
+    await expect(store.update(missionId, base.revision + 1, current => ({ ...current, revision: current.revision + 1 })))
+      .resolves.toMatchObject({ kind: 'updated', snapshot: { revision: base.revision + 2 } })
+    await close()
+  })
+})
+
+describe('MissionStore contract types', () => {
+  it('rejects a Store whose update callback cannot declare a consumption', () => {
+    const store = createInMemoryMissionStore()
+    const legacyUpdate = (
+      _missionId: MissionId,
+      _expectedRevision: number,
+      _update: (current: MissionSnapshot) => MissionSnapshot,
+    ): Promise<MissionUpdate> => Promise.resolve({ kind: 'not_found' })
+    const legacy: MissionStore = {
+      acceptStart: (idempotencyKey, canonicalRoot, createSnapshot) => (
+        store.acceptStart(idempotencyKey, canonicalRoot, createSnapshot)
+      ),
+      get: missionId => store.get(missionId),
+      listNonTerminal: () => store.listNonTerminal(),
+      // @ts-expect-error a Store written for 0.2.2 cannot accept a callback that returns a MissionChange
+      update: legacyUpdate,
+    }
+    expect(legacy.update).toBe(legacyUpdate)
   })
 })
 

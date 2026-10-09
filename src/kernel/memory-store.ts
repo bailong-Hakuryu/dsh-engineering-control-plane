@@ -12,10 +12,23 @@ export type MissionUpdate =
   | { readonly kind: 'revision_conflict'; readonly snapshot: MissionSnapshot }
   | { readonly kind: 'decision_message_consumed'; readonly snapshot: MissionSnapshot }
 
+/** Marks a MissionChange; no snapshot decoded from storage can carry it. */
+export const MISSION_CHANGE: unique symbol = Symbol('MissionChange')
+
 /** A Mission replacement that also consumes one Decision Message (ADR 0098). */
 export interface MissionChange {
+  readonly [MISSION_CHANGE]: true
   readonly snapshot: MissionSnapshot
   readonly consumes: DecisionMessageConsumption
+}
+
+/** Declare that a Mission replacement consumes one Decision Message. */
+export function missionChange(snapshot: MissionSnapshot, consumes: DecisionMessageConsumption): MissionChange {
+  return { [MISSION_CHANGE]: true, snapshot, consumes }
+}
+
+function isMissionChange(result: MissionSnapshot | MissionChange): result is MissionChange {
+  return Object.hasOwn(result, MISSION_CHANGE)
 }
 
 /**
@@ -27,7 +40,7 @@ export function resolveMissionChange(
   expectedRevision: number,
   result: MissionSnapshot | MissionChange,
 ): { readonly snapshot: MissionSnapshot; readonly consumes?: DecisionMessageConsumption } {
-  if (!('consumes' in result)) return { snapshot: result }
+  if (!isMissionChange(result)) return { snapshot: result }
   if (result.consumes.missionId !== missionId || result.consumes.missionRevision !== expectedRevision) {
     throw new Error('A Decision Message consumption must name the updated Mission and its expected revision')
   }
@@ -60,18 +73,19 @@ export interface MissionStore {
   listNonTerminal(): Promise<readonly MissionSnapshot[]>
 
   /**
-   * Atomically update one Mission when its revision matches.
+   * Atomically update one Mission when its revision matches. Declared as a
+   * property so a Store whose callback cannot return a MissionChange fails to compile.
    * @param missionId - Mission to update.
    * @param expectedRevision - caller-observed revision.
    * @param update - pure replacement function invoked only after the match; it may
    *   also declare the Decision Message it consumes.
    * @returns update, not-found, conflict, or already-consumed facts.
    */
-  update(
+  readonly update: (
     missionId: MissionId,
     expectedRevision: number,
     update: (current: MissionSnapshot) => MissionSnapshot | MissionChange,
-  ): Promise<MissionUpdate>
+  ) => Promise<MissionUpdate>
 }
 
 class InMemoryMissionStore implements MissionStore {
