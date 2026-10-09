@@ -104,6 +104,7 @@ export {
   designClosed,
   designFrontier,
   frontierDigest,
+  inspectLedgerDecisionMessages,
   ledgerDecisionMessageConsumptions,
   nextDesignStep,
   protocolVersionOf,
@@ -111,7 +112,7 @@ export {
   DESIGN_CLOSURE_CONFIRM,
   DESIGN_CLOSURE_REVISIT,
 } from './design-ledger.js'
-export type { DesignStep } from './design-ledger.js'
+export type { DesignStep, LedgerDecisionMessages } from './design-ledger.js'
 export type * from './types.js'
 export type { MissionChange, MissionStore, MissionUpdate } from './memory-store.js'
 

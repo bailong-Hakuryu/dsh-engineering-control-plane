@@ -10,6 +10,7 @@ import {
   decisionMessageConsumption,
   missionChange,
   decisionMessageConsumptions,
+  inspectLedgerDecisionMessages,
   ledgerDecisionMessageConsumptions,
   sameDecisionMessageConsumption,
   type DecisionAuthority,
@@ -105,6 +106,17 @@ describe('Decision Message consumption derivation', () => {
       { decisionId: 'D2', authority: { ...authority, ...change } },
     ])
     expect(() => ledgerDecisionMessageConsumptions(snapshot)).toThrow(/conflicting resolutions/)
+  })
+
+  it('reports a conflicting message without discarding the other messages of its Ledger', () => {
+    const snapshot = ledgerSnapshot('mission-a', [
+      { decisionId: 'D1', authority },
+      { decisionId: 'D2', authority: { ...authority, sessionId: 'session-other' } },
+      { decisionId: 'D3', authority: { ...authority, messageId: 'message-2', missionRevision: 5 } },
+    ])
+    const ledger = inspectLedgerDecisionMessages(snapshot)
+    expect(ledger.conflictingMessageIds).toEqual(['message-1'])
+    expect(ledger.consumptions.map(item => item.messageId)).toEqual(['message-2'])
   })
 
   it('refuses one message consumed by two Missions across the Store', () => {

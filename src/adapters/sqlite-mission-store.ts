@@ -651,6 +651,43 @@ export async function openSqliteMissionStore(options: SqliteMissionStoreOptions)
   return new SqliteMissionStore(opened.db, opened.path)
 }
 
+/** Read-only facts of a schema 1 or 2 Store that this build would migrate. */
+export interface LegacySqliteMissionStoreInspection {
+  readonly schemaVersion: number
+  readonly snapshots: readonly MissionSnapshot[]
+}
+
+/** Open a schema 1 or 2 Store read-only, validated against its own schema, so the doctor can diagnose it. */
+export function inspectLegacySqliteMissionStore(path: string): LegacySqliteMissionStoreInspection {
+  const actual = resolve(path)
+  const immutableUrl = pathToFileURL(actual)
+  immutableUrl.searchParams.set('immutable', '1')
+  const db = new DatabaseSync(immutableUrl.href, { readOnly: true })
+  try {
+    const integrity = db.prepare('PRAGMA quick_check').get() as { quick_check?: unknown } | undefined
+    if (integrity?.quick_check !== 'ok') {
+      throw new MissionStoreFormatError('corrupt_store', `Mission database at "${actual}" failed quick_check`)
+    }
+    const schemaVersion = integerField(db.prepare('PRAGMA user_version').get(), 'user_version')
+    if (schemaVersion !== 1 && schemaVersion !== 2) {
+      throw new MissionStoreFormatError('unsupported_format', `Mission database at "${actual}" is not a schema 1 or 2 Store`)
+    }
+    const applicationId = integerField(db.prepare('PRAGMA application_id').get(), 'application_id')
+    if (applicationId !== MISSION_STORE_APPLICATION_ID) {
+      throw new MissionStoreFormatError('corrupt_store', `Mission database at "${actual}" has a foreign application id`)
+    }
+    validateSchema(db, actual, schemaVersion)
+    const rows = db.prepare(`
+      SELECT mission_id, canonical_root, revision, status, snapshot_json
+      FROM missions
+      ORDER BY updated_at, mission_id
+    `).all() as unknown as MissionRow[]
+    return { schemaVersion, snapshots: rows.map(row => decodeSnapshot(row, actual)) }
+  } finally {
+    db.close()
+  }
+}
+
 /** Open an existing database read-only and validate its complete current format. */
 export function inspectSqliteMissionStore(path: string): SqliteMissionStoreInspection {
   const actual = resolve(path)

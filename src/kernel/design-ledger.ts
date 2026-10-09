@@ -239,13 +239,21 @@ export function sameDecisionMessageConsumption(
     && left.consumedAt === right.consumedAt
 }
 
+/** One Mission's derivable consumptions and the messages whose resolutions disagree. */
+export interface LedgerDecisionMessages {
+  readonly consumptions: readonly DecisionMessageConsumption[]
+  readonly conflictingMessageIds: readonly string[]
+}
+
 /**
- * One consumption per Decision Message resolved in this Mission's Ledger, in
- * Ledger order. Resolutions of one message that disagree on Session, digests,
- * or revision cannot come from one `decide` command and throw.
+ * Derive one consumption per Decision Message resolved in this Mission's
+ * Ledger, in Ledger order. Resolutions of one message that disagree on
+ * Session, digests, or revision cannot come from one `decide` command; such a
+ * message is reported as conflicting instead of being derived.
  */
-export function ledgerDecisionMessageConsumptions(snapshot: MissionSnapshot): readonly DecisionMessageConsumption[] {
+export function inspectLedgerDecisionMessages(snapshot: MissionSnapshot): LedgerDecisionMessages {
   const byMessage = new Map<string, DecisionMessageConsumption>()
+  const conflicting = new Set<string>()
   for (const resolution of snapshot.designLedger?.resolutions ?? []) {
     const derived = decisionMessageConsumption(snapshot.missionId, resolution.authority, resolution.resolvedAt)
     const prior = byMessage.get(derived.messageId)
@@ -257,10 +265,23 @@ export function ledgerDecisionMessageConsumptions(snapshot: MissionSnapshot): re
       || prior.frontierDigest !== derived.frontierDigest
       || prior.missionRevision !== derived.missionRevision
     ) {
-      throw new Error(`Decision Message '${derived.messageId}' has conflicting resolutions in Mission '${snapshot.missionId}'`)
+      conflicting.add(derived.messageId)
     }
   }
-  return [...byMessage.values()]
+  return {
+    consumptions: [...byMessage.values()].filter(consumption => !conflicting.has(consumption.messageId)),
+    conflictingMessageIds: [...conflicting],
+  }
+}
+
+/** One consumption per Decision Message in this Mission's Ledger; a conflicting message throws. */
+export function ledgerDecisionMessageConsumptions(snapshot: MissionSnapshot): readonly DecisionMessageConsumption[] {
+  const ledger = inspectLedgerDecisionMessages(snapshot)
+  const conflict = ledger.conflictingMessageIds[0]
+  if (conflict !== undefined) {
+    throw new Error(`Decision Message '${conflict}' has conflicting resolutions in Mission '${snapshot.missionId}'`)
+  }
+  return ledger.consumptions
 }
 
 /** Every consumption across the Store; a message resolved by two Missions throws. */

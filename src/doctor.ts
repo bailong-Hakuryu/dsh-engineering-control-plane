@@ -2,8 +2,10 @@ import { stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import {
+  inspectLegacySqliteMissionStore,
   inspectSqliteMissionStore,
   MissionStoreFormatError,
+  type LegacySqliteMissionStoreInspection,
 } from './adapters/sqlite-mission-store.js'
 import {
   createFilesystemEvidenceStore,
@@ -11,8 +13,9 @@ import {
 } from './evidence/filesystem-store.js'
 import { validateAssuranceSubmissionV1 } from './assurance-provider/submission.js'
 import {
-  ledgerDecisionMessageConsumptions,
+  inspectLedgerDecisionMessages,
   sameDecisionMessageConsumption,
+  type LedgerDecisionMessages,
 } from './kernel/design-ledger.js'
 import type { DecisionMessageConsumption, MissionSnapshot } from './kernel/types.js'
 
@@ -20,6 +23,8 @@ export interface DoctorIssue {
   readonly code: string
   readonly detail: string
   readonly missionId?: string
+  /** The other Mission involved when a Decision Message is bound to two. */
+  readonly relatedMissionId?: string
   readonly recordId?: string
   readonly messageId?: string
 }
@@ -74,40 +79,71 @@ function databaseIssue(error: unknown): DoctorIssue {
   }
 }
 
+interface LedgerWalk {
+  readonly expected: ReadonlyMap<string, DecisionMessageConsumption>
+  /** Messages no single record could match: conflicting within a Ledger or resolved by two Missions. */
+  readonly unverifiable: ReadonlySet<string>
+  readonly unreadableMissions: ReadonlySet<string>
+  readonly issues: readonly DoctorIssue[]
+}
+
+/** Derive the consumption every Ledger expects, reporting each message no record could satisfy once. */
+function walkLedgers(snapshots: readonly MissionSnapshot[], code: string, prefix: string): LedgerWalk {
+  const issues: DoctorIssue[] = []
+  const expected = new Map<string, DecisionMessageConsumption>()
+  const unverifiable = new Set<string>()
+  const unreadableMissions = new Set<string>()
+  for (const snapshot of snapshots) {
+    let ledger: LedgerDecisionMessages
+    try {
+      ledger = inspectLedgerDecisionMessages(snapshot)
+    } catch {
+      issues.push({
+        code,
+        detail: `${prefix}The Mission Ledger resolutions cannot be read.`,
+        missionId: snapshot.missionId,
+      })
+      unreadableMissions.add(snapshot.missionId)
+      continue
+    }
+    for (const messageId of ledger.conflictingMessageIds) {
+      issues.push({
+        code,
+        detail: `${prefix}Resolutions of one Decision Message disagree within the Mission Ledger.`,
+        missionId: snapshot.missionId,
+        messageId,
+      })
+      unverifiable.add(messageId)
+    }
+    for (const consumption of ledger.consumptions) {
+      const first = expected.get(consumption.messageId)
+      if (first === undefined) {
+        expected.set(consumption.messageId, consumption)
+        continue
+      }
+      issues.push({
+        code,
+        detail: `${prefix}One Decision Message resolves questions in more than one Mission.`,
+        missionId: consumption.missionId,
+        relatedMissionId: first.missionId,
+        messageId: consumption.messageId,
+      })
+      unverifiable.add(consumption.messageId)
+    }
+  }
+  return { expected, unverifiable, unreadableMissions, issues }
+}
+
 /** Compare consumption records with every Design Ledger in both directions (ADR 0098). */
 function decisionMessageIssues(
   snapshots: readonly MissionSnapshot[],
   recorded: readonly DecisionMessageConsumption[],
 ): DoctorIssue[] {
-  const issues: DoctorIssue[] = []
-  const expected = new Map<string, DecisionMessageConsumption>()
-  for (const snapshot of snapshots) {
-    let derived: readonly DecisionMessageConsumption[]
-    try {
-      derived = ledgerDecisionMessageConsumptions(snapshot)
-    } catch {
-      issues.push({
-        code: 'decision_message_consumption_mismatch',
-        detail: 'Resolutions of one Decision Message disagree within the Mission Ledger.',
-        missionId: snapshot.missionId,
-      })
-      continue
-    }
-    for (const consumption of derived) {
-      if (expected.has(consumption.messageId)) {
-        issues.push({
-          code: 'decision_message_consumption_mismatch',
-          detail: 'One Decision Message resolves questions in more than one Mission.',
-          missionId: consumption.missionId,
-          messageId: consumption.messageId,
-        })
-        continue
-      }
-      expected.set(consumption.messageId, consumption)
-    }
-  }
+  const walk = walkLedgers(snapshots, 'decision_message_consumption_mismatch', '')
+  const issues = [...walk.issues]
   const byMessage = new Map(recorded.map(record => [record.messageId, record]))
-  for (const consumption of expected.values()) {
+  for (const consumption of walk.expected.values()) {
+    if (walk.unverifiable.has(consumption.messageId)) continue
     const record = byMessage.get(consumption.messageId)
     if (record === undefined) {
       issues.push({
@@ -121,21 +157,33 @@ function decisionMessageIssues(
         code: 'decision_message_consumption_mismatch',
         detail: 'A consumption record disagrees with its Mission Ledger.',
         missionId: consumption.missionId,
+        ...record.missionId === consumption.missionId ? {} : { relatedMissionId: record.missionId },
         messageId: consumption.messageId,
       })
     }
   }
   for (const record of recorded) {
-    if (!expected.has(record.messageId)) {
-      issues.push({
-        code: 'orphan_decision_message_consumption',
-        detail: 'No Decision Resolution explains a consumption record.',
-        missionId: record.missionId,
-        messageId: record.messageId,
-      })
-    }
+    if (
+      walk.expected.has(record.messageId)
+      || walk.unverifiable.has(record.messageId)
+      || walk.unreadableMissions.has(record.missionId)
+    ) continue
+    issues.push({
+      code: 'orphan_decision_message_consumption',
+      detail: 'No Decision Resolution explains a consumption record.',
+      missionId: record.missionId,
+      messageId: record.messageId,
+    })
   }
   return issues
+}
+
+function legacyInspection(path: string): LegacySqliteMissionStoreInspection | undefined {
+  try {
+    return inspectLegacySqliteMissionStore(path)
+  } catch {
+    return undefined
+  }
 }
 
 /** Inspect durable Mission and Evidence integrity without creating, migrating, or repairing anything. */
@@ -174,14 +222,27 @@ export async function inspectControlPlane(
   try {
     inspection = inspectSqliteMissionStore(databasePath)
   } catch (error) {
+    // A schema 1 or 2 Store still awaits migration: name any conflict that would make it refuse.
+    const legacy = error instanceof MissionStoreFormatError && error.code === 'unsupported_format'
+      ? legacyInspection(databasePath)
+      : undefined
     return {
       ok: false,
       home,
-      database: { path: databasePath, exists: true },
+      database: {
+        path: databasePath,
+        exists: true,
+        ...legacy === undefined ? {} : { schemaVersion: legacy.schemaVersion },
+      },
       missions: { total: 0, nonTerminal: 0, activeWriteLeases: 0 },
       evidence: { indexed: 0, valid: 0, missing: 0, corrupt: 0 },
       decisionMessages: { consumed: 0 },
-      issues: [databaseIssue(error)],
+      issues: [
+        databaseIssue(error),
+        ...legacy === undefined
+          ? []
+          : walkLedgers(legacy.snapshots, 'decision_message_migration_conflict', 'Migration will refuse this Store: ').issues,
+      ],
     }
   }
 

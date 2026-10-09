@@ -69,6 +69,7 @@ describe('read-only control-plane doctor', () => {
     expect(report).toMatchObject({
       ok: false,
       database: { exists: false },
+      decisionMessages: { consumed: 0 },
       issues: [{ code: 'missing_database' }],
     })
     await expect(stat(join(home, 'control-plane'))).rejects.toMatchObject({ code: 'ENOENT' })
@@ -396,19 +397,23 @@ describe('read-only control-plane doctor', () => {
   })
 
   it.each([
-    ['missing', 'DELETE FROM decision_messages', 'decision_message_consumption_missing'],
+    ['missing', 'DELETE FROM decision_messages', 'decision_message_consumption_missing', 'message-doctor', 0],
     [
       'mismatched',
       `UPDATE decision_messages SET frontier_digest = 'sha256:${'0'.repeat(64)}'`,
       'decision_message_consumption_mismatch',
+      'message-doctor',
+      1,
     ],
     [
       'orphan',
       `INSERT INTO decision_messages VALUES ('message-orphan', 'mission-doctor-decided', 'session-root',
         'sha256:${'9'.repeat(64)}', 'sha256:${'8'.repeat(64)}', 1, '${DECIDED_AT}')`,
       'orphan_decision_message_consumption',
+      'message-orphan',
+      2,
     ],
-  ])('reports a %s consumption record without repairing it', async (_case, tamperSql, code) => {
+  ])('reports a %s consumption record without repairing it', async (_case, tamperSql, code, messageId, consumed) => {
     const { home, path, missionId } = await decidedHome()
     const tamper = new DatabaseSync(path)
     tamper.exec(tamperSql)
@@ -417,7 +422,11 @@ describe('read-only control-plane doctor', () => {
 
     const report = await inspectControlPlane({ dshHome: home })
 
-    expect(report).toMatchObject({ ok: false, issues: [expect.objectContaining({ code, missionId })] })
+    expect(report).toMatchObject({
+      ok: false,
+      decisionMessages: { consumed },
+      issues: [expect.objectContaining({ code, missionId, messageId })],
+    })
     expect(digest(await readFile(path))).toBe(digest(before))
   })
 
@@ -487,12 +496,13 @@ describe('read-only control-plane doctor', () => {
         code: 'decision_message_consumption_mismatch',
         detail: 'One Decision Message resolves questions in more than one Mission.',
         missionId: missionB,
+        relatedMissionId: missionA,
         messageId: 'message-doctor-a',
       }],
     })
   })
 
-  it('reports resolutions of one Decision Message that disagree within a Ledger', async () => {
+  it('reports resolutions of one Decision Message that disagree within a Ledger, once', async () => {
     const { home, path, missionA } = await twoDecidedMissionsHome()
     rewriteResolutions(path, missionA, resolutions => [
       ...resolutions,
@@ -502,13 +512,15 @@ describe('read-only control-plane doctor', () => {
       })),
     ])
 
-    const report = await inspectControlPlane({ dshHome: home })
-
-    expect(report.ok).toBe(false)
-    expect(report.issues).toContainEqual(expect.objectContaining({
-      code: 'decision_message_consumption_mismatch',
-      missionId: missionA,
-    }))
+    await expect(inspectControlPlane({ dshHome: home })).resolves.toMatchObject({
+      ok: false,
+      issues: [{
+        code: 'decision_message_consumption_mismatch',
+        detail: 'Resolutions of one Decision Message disagree within the Mission Ledger.',
+        missionId: missionA,
+        messageId: 'message-doctor-a',
+      }],
+    })
   })
 
   it('reports a consumption record bound to another Mission', async () => {
@@ -523,9 +535,40 @@ describe('read-only control-plane doctor', () => {
       issues: [{
         code: 'decision_message_consumption_mismatch',
         missionId: missionA,
+        relatedMissionId: missionB,
         messageId: 'message-doctor-a',
       }],
     })
+  })
+
+  it('names the Decision Message conflict that will stop a schema 2 store from migrating', async () => {
+    const { home, path, missionA, missionB } = await twoDecidedMissionsHome()
+    rewriteResolutions(path, missionB, (resolutions, snapshots) => [
+      ...resolutions,
+      ...snapshots.get(missionA)!.designLedger.resolutions,
+    ])
+    const downgrade = new DatabaseSync(path)
+    downgrade.exec('DROP TABLE decision_messages')
+    downgrade.exec('PRAGMA user_version = 2')
+    downgrade.close()
+    const before = await readFile(path)
+    const entries = (await readdir(join(home, 'control-plane'))).sort()
+
+    await expect(inspectControlPlane({ dshHome: home })).resolves.toMatchObject({
+      ok: false,
+      database: { exists: true, schemaVersion: 2 },
+      issues: [
+        { code: 'unsupported_database_format' },
+        {
+          code: 'decision_message_migration_conflict',
+          missionId: missionB,
+          relatedMissionId: missionA,
+          messageId: 'message-doctor-a',
+        },
+      ],
+    })
+    expect(digest(await readFile(path))).toBe(digest(before))
+    expect((await readdir(join(home, 'control-plane'))).sort()).toEqual(entries)
   })
 
   it('reports a schema 2 store as requiring migration without migrating it', async () => {
