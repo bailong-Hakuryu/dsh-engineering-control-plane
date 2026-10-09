@@ -170,15 +170,26 @@ function normalizedSchema(db: DatabaseSync): readonly unknown[] {
   })
 }
 
+/** The complete schema of every on-disk version this build can validate. */
+const SCHEMA_SQL_BY_VERSION: ReadonlyMap<number, string> = new Map([
+  [1, MISSION_TABLES_SQL],
+  [2, MISSION_TABLES_SQL],
+  [3, SCHEMA_SQL],
+])
+
 const canonicalSchemas = new Map<number, readonly unknown[]>()
 
-/** The normalized schema of one on-disk version; schemas 1 and 2 share their tables. */
+/** The normalized schema of one on-disk version; an unknown version is unsupported. */
 function expectedSchema(version: number): readonly unknown[] {
   let schema = canonicalSchemas.get(version)
   if (schema === undefined) {
+    const sql = SCHEMA_SQL_BY_VERSION.get(version)
+    if (sql === undefined) {
+      throw new MissionStoreFormatError('unsupported_format', `Mission database schema ${version} is not known to this build`)
+    }
     const reference = new DatabaseSync(':memory:')
     try {
-      reference.exec(version === MISSION_STORE_SCHEMA_VERSION ? SCHEMA_SQL : MISSION_TABLES_SQL)
+      reference.exec(sql)
       schema = normalizedSchema(reference)
     } finally {
       reference.close()
