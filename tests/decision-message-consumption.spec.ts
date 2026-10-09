@@ -200,7 +200,7 @@ describe.each(storeFactories)('%s Store: Decision Message consumption', (_name, 
       missionId: missionB,
       currentRevision: before.revision,
     })
-    expect((refusal as Error).message).not.toContain(missionA)
+    expect(JSON.stringify({ ...(refusal as object), message: (refusal as Error).message })).not.toContain(missionA)
     const after = await kernel.snapshot(missionB, deciderAuthority(repositoryB))
     expect(after.revision).toBe(before.revision)
     expect(after.designLedger?.resolutions).toEqual([])
@@ -208,7 +208,7 @@ describe.each(storeFactories)('%s Store: Decision Message consumption', (_name, 
     await close()
   })
 
-  it('records one consumption for a message that answers several questions', async () => {
+  it('refuses another Mission a message that answered several questions', async () => {
     const { store, close } = await open()
     const kernel = kernelOver(store)
     const missionA = await startBlockedOnDecision(kernel, repositoryA, {
@@ -417,7 +417,28 @@ describe('MissionStore contract types', () => {
 })
 
 describe('SQLite Store: Decision Message consumption across connections', () => {
-  it('lets exactly one connection consume a message and keeps it consumed after restart', async () => {
+  it('records one row for a message that answers several questions', async () => {
+    const path = await temporaryDatabase()
+    const store = await openSqliteMissionStore({ path })
+    const kernel = createControlPlaneKernel({
+      store,
+      nextMissionId: missionIds('mission-a'),
+      now: () => DECIDED_AT,
+      resolveEffectivePolicy: () => designPolicy,
+    })
+    const missionA = await startBlockedOnDecision(kernel, repositoryA, {
+      idempotencyKey: 'start-a',
+      decisions: [scopeDecision, rangeDecision],
+    })
+    await decideAll(kernel, repositoryA, missionA, 'message-two-answers')
+    await store.close()
+
+    expect(readDecisionMessages(path)).toEqual([
+      expect.objectContaining({ message_id: 'message-two-answers', mission_id: missionA }),
+    ])
+  })
+
+  it('keeps a consumed message refused on every connection and after restart', async () => {
     const path = await temporaryDatabase()
     const first = await openSqliteMissionStore({ path })
     const second = await openSqliteMissionStore({ path })

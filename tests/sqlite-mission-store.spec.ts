@@ -352,6 +352,47 @@ describe('SqliteMissionStore', () => {
     db.close()
   }
 
+  function readMissionRows(path: string): Record<string, unknown>[] {
+    const db = new DatabaseSync(path, { readOnly: true })
+    try {
+      return (db.prepare('SELECT mission_id, revision, status, snapshot_json FROM missions ORDER BY mission_id').all() as
+        Record<string, unknown>[]).map(row => ({ ...row }))
+    } finally {
+      db.close()
+    }
+  }
+
+  it('refuses to migrate a v2 store whose Mission resolved one message inconsistently', async () => {
+    const path = await temporaryDatabase()
+    const original = await openSqliteMissionStore({ path })
+    const kernel = decisionKernel(original, 'mission-a')
+    const missionA = await startBlockedOnDecision(kernel, repositoryA, {
+      idempotencyKey: 'start-a',
+      decisions: [scopeDecision, rangeDecision],
+    })
+    await decideAll(kernel, repositoryA, missionA, 'message-a')
+    await original.close()
+    downgradeToSchema2(path)
+    const tamper = new DatabaseSync(path)
+    const row = tamper.prepare('SELECT snapshot_json FROM missions WHERE mission_id = ?').get(missionA) as {
+      readonly snapshot_json: string
+    }
+    const snapshot = JSON.parse(row.snapshot_json) as {
+      designLedger: { resolutions: { authority: { sessionId: string } }[] }
+    }
+    snapshot.designLedger.resolutions[1]!.authority.sessionId = 'session-other'
+    tamper.prepare('UPDATE missions SET snapshot_json = ? WHERE mission_id = ?').run(JSON.stringify(snapshot), missionA)
+    tamper.close()
+
+    await expect(openSqliteMissionStore({ path })).rejects.toMatchObject({
+      code: 'corrupt_store',
+      cause: { message: expect.stringMatching(/conflicting resolutions/) },
+    })
+    const db = new DatabaseSync(path, { readOnly: true })
+    expect(db.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 2 })
+    db.close()
+  })
+
   it('backs up a v2 store and backfills one consumption per answered message', async () => {
     const path = await temporaryDatabase()
     const original = await openSqliteMissionStore({ path })
@@ -365,6 +406,7 @@ describe('SqliteMissionStore', () => {
     const answeredRevision = (await original.get(missionA))!.designLedger!.resolutions[0]!.authority.missionRevision
     await original.close()
     downgradeToSchema2(path)
+    const v2Missions = readMissionRows(path)
 
     const migrated = await openSqliteMissionStore({ path })
     const migratedKernel = decisionKernel(migrated)
@@ -374,8 +416,14 @@ describe('SqliteMissionStore', () => {
       .resolves.toMatchObject({ status: 'ANALYZING' })
     await migrated.close()
 
-    const files = await readdir(dirname(path))
-    expect(files.some(file => file.startsWith('control-plane.sqlite.v2.backup-'))).toBe(true)
+    const backups = (await readdir(dirname(path))).filter(file => file.startsWith('control-plane.sqlite.v2.backup-'))
+    expect(backups).toHaveLength(1)
+    const backupPath = join(dirname(path), backups[0]!)
+    const backup = new DatabaseSync(backupPath, { readOnly: true })
+    expect(backup.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 2 })
+    expect(backup.prepare("SELECT name FROM sqlite_schema WHERE name = 'decision_messages'").all()).toEqual([])
+    backup.close()
+    expect(readMissionRows(backupPath)).toEqual(v2Missions)
     const db = new DatabaseSync(path, { readOnly: true })
     expect(db.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 3 })
     expect(db.prepare(`
