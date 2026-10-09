@@ -9,6 +9,7 @@ import {
   createInMemoryMissionStore,
   decisionMessageConsumption,
   missionChange,
+  resolveMissionChange,
   decisionMessageConsumptions,
   inspectLedgerDecisionMessages,
   ledgerDecisionMessageConsumptions,
@@ -413,6 +414,25 @@ describe('MissionStore contract types', () => {
       update: legacyUpdate,
     }
     expect(legacy.update).toBe(legacyUpdate)
+  })
+
+  it('lets a custom Store recognise a declared consumption', () => {
+    const snapshot = { missionId: 'mission-a', revision: 2 } as unknown as MissionSnapshot
+    const consumes = decisionMessageConsumption('mission-a' as MissionId, {
+      principalId: 'human:session-root',
+      sessionId: 'session-root',
+      turn: 1,
+      messageId: 'message-custom',
+      messageDigest: MESSAGE_DIGEST,
+      grammar: 'mapping',
+      missionRevision: 1,
+      frontierDigest: `sha256:${'8'.repeat(64)}`,
+    }, DECIDED_AT)
+
+    expect(resolveMissionChange('mission-a' as MissionId, 1, missionChange(snapshot, consumes)))
+      .toMatchObject({ snapshot, consumes })
+    expect(resolveMissionChange('mission-a' as MissionId, 1, { ...snapshot, consumes } as unknown as MissionSnapshot).consumes)
+      .toBeUndefined()
   })
 })
 

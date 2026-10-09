@@ -178,11 +178,26 @@ function decisionMessageIssues(
   return issues
 }
 
-function legacyInspection(path: string): LegacySqliteMissionStoreInspection | undefined {
+const MIGRATION_REFUSAL = 'Migration will refuse this Store: '
+
+/**
+ * Diagnose a Store that still awaits migration: name every conflict or
+ * corruption that would make migration refuse it. A Store that is not
+ * schema 1 or 2 adds nothing beyond the original issue.
+ */
+function legacyDiagnosis(path: string): { readonly schemaVersion?: number; readonly issues: readonly DoctorIssue[] } {
+  let legacy: LegacySqliteMissionStoreInspection
   try {
-    return inspectLegacySqliteMissionStore(path)
-  } catch {
-    return undefined
+    legacy = inspectLegacySqliteMissionStore(path)
+  } catch (error) {
+    if (error instanceof MissionStoreFormatError && error.code === 'corrupt_store') {
+      return { issues: [{ code: 'corrupt_database', detail: `${MIGRATION_REFUSAL}${error.message}` }] }
+    }
+    return { issues: [] }
+  }
+  return {
+    schemaVersion: legacy.schemaVersion,
+    issues: walkLedgers(legacy.snapshots, 'decision_message_migration_conflict', MIGRATION_REFUSAL).issues,
   }
 }
 
@@ -222,27 +237,21 @@ export async function inspectControlPlane(
   try {
     inspection = inspectSqliteMissionStore(databasePath)
   } catch (error) {
-    // A schema 1 or 2 Store still awaits migration: name any conflict that would make it refuse.
     const legacy = error instanceof MissionStoreFormatError && error.code === 'unsupported_format'
-      ? legacyInspection(databasePath)
-      : undefined
+      ? legacyDiagnosis(databasePath)
+      : { issues: [] }
     return {
       ok: false,
       home,
       database: {
         path: databasePath,
         exists: true,
-        ...legacy === undefined ? {} : { schemaVersion: legacy.schemaVersion },
+        ...legacy.schemaVersion === undefined ? {} : { schemaVersion: legacy.schemaVersion },
       },
       missions: { total: 0, nonTerminal: 0, activeWriteLeases: 0 },
       evidence: { indexed: 0, valid: 0, missing: 0, corrupt: 0 },
       decisionMessages: { consumed: 0 },
-      issues: [
-        databaseIssue(error),
-        ...legacy === undefined
-          ? []
-          : walkLedgers(legacy.snapshots, 'decision_message_migration_conflict', 'Migration will refuse this Store: ').issues,
-      ],
+      issues: [databaseIssue(error), ...legacy.issues],
     }
   }
 

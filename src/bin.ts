@@ -6,8 +6,9 @@ const USAGE = `Usage: dsh-control-plane doctor [--dsh-home <absolute-path>] [--p
 Reads and validates the Control Plane database, lease state, Evidence manifest,
 Evidence envelopes, and Decision Message consumption records against every
 Design Ledger. A schema 1 or 2 database is reported as requiring migration,
-with any conflict that would make the migration refuse it. This command never
-creates, migrates, repairs, clears, or deletes Control Plane state.`
+together with any Decision Message conflict or corruption it can read that
+would make the migration refuse it. This command never creates, migrates,
+repairs, clears, or deletes Control Plane state.`
 
 function usageError(message: string): never {
   throw new TypeError(`${message}\n\n${USAGE}`)

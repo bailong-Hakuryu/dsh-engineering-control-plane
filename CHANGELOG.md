@@ -20,17 +20,21 @@ All notable changes to this project are documented in this file.
   return a `MissionChange` built with `missionChange(snapshot, consumes)`, so
   a Store written for 0.2.2 no longer type-checks. A custom Store must record
   the consumption in the same transaction as the Mission write and return
-  `decision_message_consumed` for a message ID it already holds. A snapshot
-  that merely carries a `consumes` key is still treated as a snapshot.
+  `decision_message_consumed` for a message ID it already holds;
+  `resolveMissionChange` separates a declared consumption from the snapshot.
+  A snapshot that merely carries a `consumes` key is still treated as a
+  snapshot. The kernel also exports `inspectLedgerDecisionMessages`.
 - `dsh-control-plane doctor` compares the consumption records with every
   Design Ledger and reports missing, mismatched, and orphan records. The
   report gains `decisionMessages.consumed`, and issues may carry `messageId`
   and `relatedMissionId`. A message that conflicts within one Ledger is
   reported once. Before a schema 1 or 2 Store is migrated, the doctor still
   reports that it requires migration and also names each
-  `decision_message_migration_conflict` that would make the migration refuse it.
-- Entering read-only Safe Mode now logs its reason (Store error code, message,
-  and cause) at error level.
+  `decision_message_migration_conflict`, or the corruption, that would make
+  the migration refuse it.
+- Entering read-only Safe Mode now logs its reason at error level: the Store
+  error code and message, and only the name of any other error or cause, so
+  no Mission content reaches the log.
 - Admit DeepSeek Harness `0.2.0-rc.2`, npm `latest` since 2026-09-29, into
   the exact peer disjunction. It ships the same Cordis graph as 0.2.0-rc.1,
   and its matrix lanes failed only the fail-closed version admission.

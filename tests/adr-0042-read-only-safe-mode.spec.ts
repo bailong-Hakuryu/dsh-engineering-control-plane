@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   MISSION_STORE_APPLICATION_ID,
   MISSION_STORE_SCHEMA_VERSION,
+  openSqliteMissionStore,
 } from '../src/adapters/sqlite-mission-store.ts'
 import { inspectControlPlane } from '../src/doctor.ts'
 import EngineeringControlPlane from '../src/index.ts'
@@ -61,7 +62,47 @@ function config(repository: string, dshHome: string): Config {
   }
 }
 
+function errorLog(ctx: Context): string[] {
+  return ctx.logger.buffer
+    .filter(message => message.type === 'error')
+    .map(message => message.args.map(argument => String(argument)).join(' '))
+}
+
 describe('ADR 0042: startup failures enter read-only Safe Mode', () => {
+  it('logs why Safe Mode was entered without copying Mission content', async () => {
+    const repository = await cleanRepository()
+    const dshHome = await mkdtemp(join(tmpdir(), 'dsh-control-plane-adr-0042-home-'))
+    temporaryRoots.push(dshHome)
+    const databasePath = join(dshHome, 'control-plane', 'control-plane.sqlite')
+    const store = await openSqliteMissionStore({ path: databasePath })
+    await store.close()
+    const tamper = new DatabaseSync(databasePath)
+    tamper.prepare(`
+      INSERT INTO missions (mission_id, canonical_root, revision, status, snapshot_json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run('mission-secret', 'D:/secret-root', 1, 'ANALYZING', '{"objective": TOPSECRET-OBJECTIVE}', '2026-10-09T00:00:00.000Z')
+    tamper.close()
+    const ctx = new Context()
+    const subprocessFiber = await ctx.plugin(LocalSubprocessRuntime)
+    const subagentFiber = await ctx.plugin(SubagentRuntime)
+    let serviceFiber: Awaited<ReturnType<Context['plugin']>> | undefined
+
+    try {
+      serviceFiber = await ctx.plugin(EngineeringControlPlane, config(repository, dshHome))
+      await expect(ctx.engineeringControlPlane.whenReady()).rejects.toMatchObject({ code: 'CONTROL_PLANE_UNAVAILABLE' })
+
+      const logged = errorLog(ctx).join('\n')
+      expect(logged).toContain('read-only Safe Mode')
+      expect(logged).toContain('corrupt_store')
+      expect(logged).toContain('cause: SyntaxError')
+      expect(logged).not.toContain('TOPSECRET')
+    } finally {
+      await serviceFiber?.dispose()
+      await subagentFiber.dispose()
+      await subprocessFiber.dispose()
+    }
+  })
+
   it('keeps the Service and doctor available while every Mission operation fails closed', async () => {
     const repository = await cleanRepository()
     const dshHome = await mkdtemp(join(tmpdir(), 'dsh-control-plane-adr-0042-home-'))
@@ -85,14 +126,8 @@ describe('ADR 0042: startup failures enter read-only Safe Mode', () => {
       const service = ctx.engineeringControlPlane
       const unavailable = { code: 'CONTROL_PLANE_UNAVAILABLE' }
       await expect(service.whenReady()).rejects.toMatchObject(unavailable)
-      expect(ctx.logger.buffer.some(message => (
-        message.type === 'error'
-        && message.args.some(argument => (
-          typeof argument === 'string'
-          && argument.includes('read-only Safe Mode')
-          && argument.includes('corrupt_store')
-        ))
-      ))).toBe(true)
+      expect(errorLog(ctx).some(line => line.includes('read-only Safe Mode') && line.includes('corrupt_store')))
+        .toBe(true)
 
       const agent = {
         id: 'agent-safe-mode-fixture',

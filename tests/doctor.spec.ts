@@ -541,6 +541,67 @@ describe('read-only control-plane doctor', () => {
     })
   })
 
+  it('reports a duplicated message once even when its record names the second Mission', async () => {
+    const { home, path, missionA, missionB } = await twoDecidedMissionsHome()
+    rewriteResolutions(path, missionB, (resolutions, snapshots) => [
+      ...resolutions,
+      ...snapshots.get(missionA)!.designLedger.resolutions,
+    ])
+    const tamper = new DatabaseSync(path)
+    tamper.prepare("UPDATE decision_messages SET mission_id = ? WHERE message_id = 'message-doctor-a'").run(missionB)
+    tamper.close()
+
+    await expect(inspectControlPlane({ dshHome: home })).resolves.toMatchObject({
+      ok: false,
+      issues: [{
+        code: 'decision_message_consumption_mismatch',
+        detail: 'One Decision Message resolves questions in more than one Mission.',
+        missionId: missionB,
+        relatedMissionId: missionA,
+        messageId: 'message-doctor-a',
+      }],
+    })
+  })
+
+  it('reports an unreadable Ledger once without calling its records orphans', async () => {
+    const { home, path, missionA } = await twoDecidedMissionsHome()
+    rewriteResolutions(path, missionA, () => [{} as LedgerResolution])
+
+    await expect(inspectControlPlane({ dshHome: home })).resolves.toMatchObject({
+      ok: false,
+      issues: [{
+        code: 'decision_message_consumption_mismatch',
+        detail: 'The Mission Ledger resolutions cannot be read.',
+        missionId: missionA,
+      }],
+    })
+  })
+
+  it.each([
+    ['a malformed Mission row', `UPDATE missions SET snapshot_json = '{"objective": TOPSECRET}' WHERE mission_id = 'mission-doctor-decided'`],
+    ['an unexpected table', 'CREATE TABLE unexpected (id INTEGER)'],
+  ])('reports that migration will refuse a schema 2 store with %s', async (_case, tamperSql) => {
+    const { home, path } = await decidedHome()
+    const downgrade = new DatabaseSync(path)
+    downgrade.exec('DROP TABLE decision_messages')
+    downgrade.exec('PRAGMA user_version = 2')
+    downgrade.exec(tamperSql)
+    downgrade.close()
+    const before = await readFile(path)
+
+    const report = await inspectControlPlane({ dshHome: home })
+
+    expect(report).toMatchObject({
+      ok: false,
+      issues: [
+        { code: 'unsupported_database_format' },
+        { code: 'corrupt_database', detail: expect.stringMatching(/^Migration will refuse this Store: /) },
+      ],
+    })
+    expect(JSON.stringify(report)).not.toContain('TOPSECRET')
+    expect(digest(await readFile(path))).toBe(digest(before))
+  })
+
   it('names the Decision Message conflict that will stop a schema 2 store from migrating', async () => {
     const { home, path, missionA, missionB } = await twoDecidedMissionsHome()
     rewriteResolutions(path, missionB, (resolutions, snapshots) => [

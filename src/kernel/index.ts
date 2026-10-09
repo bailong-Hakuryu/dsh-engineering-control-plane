@@ -1,4 +1,4 @@
-import { createInMemoryMissionStore, missionChange } from './memory-store.js'
+import { createInMemoryMissionStore, missionChange, resolveMissionChange } from './memory-store.js'
 import type { MissionStore } from './memory-store.js'
 import { MissionError } from './errors.js'
 import { isMissionPhase, mayAdvance } from './state-machine.js'
@@ -96,7 +96,7 @@ const ASSURANCE_ELIGIBILITY_FAILURE_CODES = new Set<AssuranceEligibilityFailureC
   'evidence_missing',
 ])
 
-export { createInMemoryMissionStore, missionChange }
+export { createInMemoryMissionStore, missionChange, resolveMissionChange }
 export { MissionError }
 export {
   decisionMessageConsumption,

@@ -131,11 +131,22 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-/** The local operator diagnostic for a startup failure: Store error code, message, and cause. */
+/**
+ * Summarize a failure for local Operational Telemetry. Only Store messages,
+ * which this plugin composes, are kept; any other error contributes its name
+ * and code, because its message may quote Mission content (e.g. a JSON parse error).
+ */
+function failureSummary(error: unknown): string {
+  if (error instanceof MissionStoreFormatError) return `${error.code}: ${error.message}`
+  if (!(error instanceof Error)) return typeof error
+  const code = Reflect.get(error, 'code')
+  return typeof code === 'string' ? `${error.name} (${code})` : error.name
+}
+
+/** The Safe Mode diagnostic: the failure and the kind of its cause. */
 function safeModeReason(error: unknown): string {
-  const code = error instanceof MissionStoreFormatError ? `${error.code}: ` : ''
-  const cause = error instanceof Error && error.cause !== undefined ? ` (cause: ${errorMessage(error.cause)})` : ''
-  return `${code}${errorMessage(error)}${cause}`
+  const cause = error instanceof Error && error.cause !== undefined ? `; cause: ${failureSummary(error.cause)}` : ''
+  return `${failureSummary(error)}${cause}`
 }
 
 function callingCwd(agent: Agent): string {
@@ -220,8 +231,12 @@ export class EngineeringControlPlane extends Service {
       },
       (error: unknown) => {
         this.lifecycleState = 'READ_ONLY_SAFE'
-        // Error level: cordis drops warn below its default threshold, and Safe Mode refuses every Mission.
-        this.ctx.logger.error(`engineering control plane entered read-only Safe Mode: ${safeModeReason(error)}`)
+        try {
+          // Error level: cordis drops warn below its default threshold, and Safe Mode refuses every Mission.
+          this.ctx.logger.error('engineering control plane entered read-only Safe Mode: %s', safeModeReason(error))
+        } catch {
+          // A failing logger must not change the Safe Mode outcome.
+        }
         return { kind: 'READ_ONLY_SAFE' }
       },
     )
