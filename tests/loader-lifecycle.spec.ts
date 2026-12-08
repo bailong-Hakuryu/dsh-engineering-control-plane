@@ -3,10 +3,9 @@ import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, Service } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import InvariantRegistry from '@deepseek-ai/dsh-invariants'
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -76,6 +75,16 @@ async function waitForBlocked(
   throw new Error('Mission did not reach its expected provider-failure Blocked state')
 }
 
+class LegacyInvariantRegistryFixture extends Service {
+  constructor(ctx: Context) {
+    super(ctx, 'invariants')
+  }
+
+  register(): () => void {
+    return () => {}
+  }
+}
+
 describe('source plugin Loader contracts', () => {
   it('exposes one default root Service and namespace companion entrypoints', () => {
     const loader = Object.create(Loader.prototype) as Loader
@@ -108,7 +117,7 @@ describe('source plugin Loader contracts', () => {
     const ctx = new Context()
     const subprocessFiber = await ctx.plugin(LocalSubprocessRuntime)
     const subagentFiber = await ctx.plugin(SubagentRuntime)
-    const invariantRegistryFiber = await ctx.plugin(InvariantRegistry)
+    const invariantRegistryFiber = await ctx.plugin(LegacyInvariantRegistryFixture)
     const serviceFiber = await ctx.plugin(EngineeringControlPlane, config(repository, home))
     const invariantFiber = await ctx.plugin(invariantPlugin)
     const service = ctx.engineeringControlPlane

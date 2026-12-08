@@ -97,7 +97,6 @@
     "@deepseek-ai/dsh-agent": "link:../deepseek-harness-latest/packages/core/agent",
     "@deepseek-ai/dsh-commands": "link:../deepseek-harness-latest/packages/interaction/commands",
     "@deepseek-ai/dsh-home-paths": "link:../deepseek-harness-latest/packages/util/home-paths",
-    "@deepseek-ai/dsh-invariants": "link:../deepseek-harness-latest/packages/runtime-diagnostics/invariants",
     "@deepseek-ai/dsh-llm": "link:../deepseek-harness-latest/packages/llm/llm",
     "@deepseek-ai/dsh-session": "link:../deepseek-harness-latest/packages/core/session",
     "@deepseek-ai/dsh-subagent": "link:../deepseek-harness-latest/packages/subagent/subagent",

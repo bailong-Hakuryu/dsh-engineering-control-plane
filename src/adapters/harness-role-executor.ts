@@ -29,16 +29,40 @@ export interface HarnessRolePolicy {
   readonly agentOptions?: AgentOptions
 }
 
-interface ManagedActivationLike {
-  readonly childId: string
+interface LegacySubagentRunLike {
+  readonly id: unknown
+  readonly localAgent?: Agent | undefined
   readonly result: Promise<SubagentResult>
   dispose(): Promise<void>
 }
 
-interface SubagentRuntimeLike {
-  start?: SubagentRuntime['start']
-  startActivation?: (spec: Record<string, unknown>) => Promise<ManagedActivationLike>
-  getProvider?: (name: string) => { readonly prepareContinuable?: unknown } | undefined
+interface ManagedActivationLike {
+  readonly childId: unknown
+  readonly result: Promise<SubagentResult>
+  dispose(): Promise<void>
+}
+
+type LegacySubagentStartFn = (
+  provider: string,
+  request: Record<string, unknown>,
+) => Promise<LegacySubagentRunLike>
+
+type StartActivationFn = (
+  spec: Record<string, unknown>,
+) => Promise<ManagedActivationLike>
+
+type GetProviderFn = (
+  name: string,
+) => { readonly prepareContinuable?: unknown } | undefined
+
+/**
+ * Accepts real Harness `SubagentRuntime` across both 0.1.x/0.2.0 (`start`)
+ * and 0.2.1+/0.2.2+ (`startActivation`), as well as test fakes.
+ */
+export type SubagentRuntimeLike = SubagentRuntime | {
+  readonly start?: (...args: never[]) => Promise<LegacySubagentRunLike>
+  readonly startActivation?: (...args: never[]) => Promise<ManagedActivationLike>
+  readonly getProvider?: GetProviderFn
 }
 
 /** Host-owned subagent provider and per-role authority policy. */
@@ -225,22 +249,40 @@ export class HarnessRoleExecutor implements RoleExecutor {
       `attempt ${request.attempt}`,
     ].join(' · ')
 
-    if (typeof this.options.subagents.startActivation === 'function') {
-      return this.startWithActivation(request, before, policy, label)
+    const startActivationFn = Reflect.get(this.options.subagents, 'startActivation')
+    if (typeof startActivationFn === 'function') {
+      return this.startWithActivation(
+        startActivationFn.bind(this.options.subagents) as StartActivationFn,
+        request,
+        before,
+        policy,
+        label,
+      )
     }
-    if (typeof this.options.subagents.start !== 'function') {
+    const legacyStartFn = Reflect.get(this.options.subagents, 'start')
+    if (typeof legacyStartFn !== 'function') {
       throw new Error('Harness subagent runtime provides neither startActivation nor start')
     }
-    return this.startWithLegacy(request, before, policy, label)
+    return this.startWithLegacy(
+      legacyStartFn.bind(this.options.subagents) as LegacySubagentStartFn,
+      request,
+      before,
+      policy,
+      label,
+    )
   }
 
   private async startWithActivation(
+    startActivation: StartActivationFn,
     request: RoleExecutionRequest,
     before: RepositoryObservation,
     policy: HarnessRolePolicy,
     label: string,
   ): Promise<RoleExecutionHandle> {
-    const provider = this.options.subagents.getProvider?.(this.options.provider)
+    const rawGetProvider = Reflect.get(this.options.subagents, 'getProvider')
+    const provider = typeof rawGetProvider === 'function'
+      ? (rawGetProvider.call(this.options.subagents, this.options.provider) as { readonly prepareContinuable?: unknown } | undefined)
+      : undefined
     const isLocalProvider = provider === undefined || provider.prepareContinuable !== undefined
     const reservedChildId = isLocalProvider ? `ecp-role-${randomUUID()}` : undefined
     let disposeCreatedListener: (() => void) | undefined
@@ -253,7 +295,7 @@ export class HarnessRoleExecutor implements RoleExecutor {
     }
     let activation: ManagedActivationLike
     try {
-      activation = await this.options.subagents.startActivation!({
+      activation = await startActivation({
         provider: this.options.provider,
         label,
         prompt: [{ type: 'text', text: request.prompt }],
@@ -284,7 +326,7 @@ export class HarnessRoleExecutor implements RoleExecutor {
         providerRunId: String(activation.childId),
         ...isLocalProvider ? { sessionId: String(activation.childId) } : {},
       },
-      result: activation.result.then(async result => ({
+      result: activation.result.then(async (result: SubagentResult) => ({
         stopReason: result.stopReason,
         ...result.structured === undefined ? {} : { structured: result.structured },
         ...result.diagnostic === undefined ? {} : { diagnostic: result.diagnostic },
@@ -302,6 +344,7 @@ export class HarnessRoleExecutor implements RoleExecutor {
   }
 
   private async startWithLegacy(
+    legacyStart: LegacySubagentStartFn,
     request: RoleExecutionRequest,
     before: RepositoryObservation,
     policy: HarnessRolePolicy,
@@ -318,9 +361,9 @@ export class HarnessRoleExecutor implements RoleExecutor {
         }
       })
     }
-    let run: Awaited<ReturnType<SubagentRuntime['start']>>
+    let run: LegacySubagentRunLike
     try {
-      run = await this.options.subagents.start!(this.options.provider, {
+      run = await legacyStart(this.options.provider, {
         label,
         prompt: [{ type: 'text', text: request.prompt }],
         parent: this.options.parent,
@@ -344,7 +387,7 @@ export class HarnessRoleExecutor implements RoleExecutor {
         providerRunId: String(run.id),
         ...run.localAgent === undefined ? {} : { sessionId: String(run.localAgent.id) },
       },
-      result: run.result.then(async result => ({
+      result: run.result.then(async (result: SubagentResult) => ({
         stopReason: result.stopReason,
         ...result.structured === undefined ? {} : { structured: result.structured },
         ...result.diagnostic === undefined ? {} : { diagnostic: result.diagnostic },
