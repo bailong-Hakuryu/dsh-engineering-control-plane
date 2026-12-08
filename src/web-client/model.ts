@@ -66,6 +66,7 @@ interface ToolCallFacts {
   readonly args: Json
   readonly outputText: string | null
   readonly output: Json
+  readonly errorDetail: string | null
 }
 
 const EMPTY: Json = Object.freeze({})
@@ -96,6 +97,15 @@ function list(value: unknown): readonly unknown[] {
   return Array.isArray(value) ? value : []
 }
 
+function errorMessage(error: unknown): string | undefined {
+  if (typeof error === 'string' && error.trim().length > 0) return error
+  const structured = record(error)
+  const message = text(structured['message'])
+  if (message !== undefined) return message
+  const code = text(structured['code'])
+  return code
+}
+
 /** Normalize a running call or a settled result node (same shape in every supported Harness). */
 function readToolCall(block: unknown): ToolCallFacts {
   const node = record(block)
@@ -103,19 +113,34 @@ function readToolCall(block: unknown): ToolCallFacts {
   const head = settled ? record(node['call']) : node
   const argsRaw = typeof head['argsRaw'] === 'string' ? head['argsRaw'] : ''
   const args = parseRecord(argsRaw)
-  if (!settled) return { state: 'running', argsRaw, args, outputText: null, output: EMPTY }
+  if (!settled) {
+    const runningError = errorMessage(node['error'])
+    if (runningError !== undefined) {
+      return {
+        state: 'error',
+        argsRaw,
+        args,
+        outputText: null,
+        output: EMPTY,
+        errorDetail: runningError,
+      }
+    }
+    return { state: 'running', argsRaw, args, outputText: null, output: EMPTY, errorDetail: null }
+  }
   const outputText = list(node['content'])
     .map(record)
     .filter(item => item['type'] === 'text' && typeof item['text'] === 'string')
     .map(item => item['text'] as string)
     .join('\n')
-  const isError = node['isError'] === true
+  const structuredError = errorMessage(node['error'])
+  const isError = node['isError'] === true || structuredError !== undefined
   return {
     state: isError ? 'error' : 'ok',
     argsRaw,
     args,
     outputText,
     output: isError ? EMPTY : parseRecord(outputText),
+    errorDetail: isError ? (outputText.trim().length > 0 ? outputText : (structuredError ?? '')) : null,
   }
 }
 
@@ -223,14 +248,20 @@ function missionAndRevision(output: Json): CardLabel[] {
 
 function start({ state, args, output }: ToolCallFacts): Body {
   const objective = text(args['objective'])
-  const accepted = shortId(text(output['missionId']))
+  const missionId = text(output['missionId'])
+  const accepted = shortId(missionId)
+  const revision = count(output['revision'])
   return {
     summary: [
       ...objective === undefined ? [] : [literal(objective)],
       ...accepted === undefined ? [] : [msg('summary.accepted', { id: accepted })],
     ],
     chips: state === 'ok' ? chip(output['status'], STATUS) : [],
-    fields: [],
+    fields: [
+      ...objective === undefined ? [] : [{ label: msg('field.objective'), value: literal(objective) }],
+      ...state === 'ok' && missionId !== undefined ? [{ label: msg('field.mission'), value: literal(missionId) }] : [],
+      ...state === 'ok' && revision !== undefined ? [{ label: msg('field.revision'), value: literal(String(revision)) }] : [],
+    ],
   }
 }
 
@@ -352,22 +383,46 @@ function decide({ state, args, output }: ToolCallFacts): Body {
     const option = text(resolution['optionId'])
     return id === undefined || option === undefined ? [] : [`${id}=${option}`]
   })
+  const missionId = text(output['missionId']) ?? text(args['missionId'])
+  const revision = count(output['revision'])
   return {
     summary: [
       ...answers.length === 0 ? [] : [literal(answers.join(' '))],
       ...state === 'ok' ? missionAndRevision(output) : [],
     ],
     chips: state === 'ok' ? chip(output['status'], STATUS) : [],
-    fields: [],
+    fields: [
+      ...missionId === undefined ? [] : [{ label: msg('field.mission'), value: literal(missionId) }],
+      ...state === 'ok' && revision !== undefined ? [{ label: msg('field.revision'), value: literal(String(revision)) }] : [],
+      ...answers.length === 0 ? [] : [{ label: msg('field.answers'), value: literal(answers.join(' ')) }],
+    ],
   }
 }
 
 function receipt({ state, args, output }: ToolCallFacts): Body {
+  const missionId = text(output['missionId']) ?? text(args['missionId'])
+  const note = text(args['reason']) ?? text(args['instructions']) ?? text(args['supplementalContext'])
   if (state !== 'ok') {
-    const id = shortId(text(args['missionId']))
-    return { summary: id === undefined ? [] : [literal(id)], chips: [], fields: [] }
+    const id = shortId(missionId)
+    return {
+      summary: id === undefined ? [] : [literal(id)],
+      chips: [],
+      fields: [
+        ...missionId === undefined ? [] : [{ label: msg('field.mission'), value: literal(missionId) }],
+        ...note === undefined ? [] : [{ label: msg('field.reason'), value: literal(note) }],
+      ],
+    }
   }
-  return { summary: missionAndRevision(output), chips: chip(output['status'], STATUS), fields: [] }
+  const revision = count(output['revision'])
+  return {
+    summary: missionAndRevision(output),
+    chips: chip(output['status'], STATUS),
+    fields: [
+      ...missionId === undefined ? [] : [{ label: msg('field.mission'), value: literal(missionId) }],
+      ...revision === undefined ? [] : [{ label: msg('field.revision'), value: literal(String(revision)) }],
+      ...note === undefined ? [] : [{ label: msg('field.reason'), value: literal(note) }],
+    ],
+  }
 }
 
 const CARDS: Readonly<Record<MissionToolName, readonly [MissionCardMessageKey, (facts: ToolCallFacts) => Body]>> = {
@@ -390,7 +445,7 @@ export function missionToolCard(toolName: MissionToolName | string, block: unkno
     summary: body.summary,
     chips: facts.state === 'error' ? [] : body.chips,
     fields: body.fields,
-    errorText: facts.state === 'error' ? (facts.outputText ?? '').split('\n')[0] ?? '' : null,
+    errorText: facts.state === 'error' ? (facts.errorDetail ?? facts.outputText ?? '').split('\n')[0] ?? '' : null,
     rawInput: facts.argsRaw,
     rawOutput: facts.outputText,
   }

@@ -1,11 +1,9 @@
 - insert:
     # Direct-use Node/pnpm profile. The launcher cwd is the deployment-owned
     # repository root; later profile rows may replace this complete config.
-    # Harness 0.1.2-alpha.1 does not mount the invariant registry in Web by
-    # default, so this shared direct-use row must precede both companions.
-    - id: engineering-control-plane-invariants
-      name: '@deepseek-ai/dsh-invariants'
-
+    # Upstream DeepSeek Harness removed its legacy runtime-invariants package
+    # after 0.2.0-rc.2 and never mounts it in Web/Base bundles, so Control Plane
+    # does not mount the legacy invariant registry or depend on it.
     - id: engineering-control-plane
       name: dsh-engineering-control-plane
       config:
@@ -16,7 +14,7 @@
             verificationProfile: node-package-scripts
             assuranceProviders:
               - providerId: dsh/security-assurance
-                providerVersion: 0.1.0-rc.17
+                providerVersion: 0.1.0-rc.18
                 activation: when-available
                 configuration:
                   repositoryBindingId: current-workspace
@@ -61,6 +59,3 @@
 
     - id: engineering-control-plane-tools
       name: dsh-engineering-control-plane/tools
-
-    - id: engineering-control-plane-invariant
-      name: dsh-engineering-control-plane/invariant

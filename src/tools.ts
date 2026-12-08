@@ -390,6 +390,51 @@ function requireAgent(exec: ToolRunContext, toolName: string): Agent {
   return exec.agent
 }
 
+function isDelegatedAgent(agent: Agent): boolean {
+  const header = (agent as {
+    readonly session?: { readonly header?: { readonly origin?: string; readonly delegationDepth?: number } }
+  }).session?.header
+  return header?.origin === 'subagent' || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)
+}
+
+function requireTopLevelAgent(exec: ToolRunContext, toolName: string): Agent {
+  const agent = requireAgent(exec, toolName)
+  if (isDelegatedAgent(agent)) {
+    throw new Error(`${toolName} can only be invoked from a top-level user session`)
+  }
+  return agent
+}
+
+function currentTurnNumber(agent: Agent): number | undefined {
+  const session = (agent as {
+    readonly session?: {
+      readonly events?: readonly { readonly type?: string; readonly data?: unknown }[]
+      readonly snapshotEvents?: () => readonly { readonly type?: string; readonly data?: unknown }[]
+    }
+  }).session
+  const events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : session?.events
+  if (!Array.isArray(events)) return undefined
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type === 'turn/end') return undefined
+    if (event?.type === 'turn/start') {
+      const turn = typeof event.data === 'object' && event.data !== null
+        ? Reflect.get(event.data, 'turn')
+        : undefined
+      if (typeof turn === 'number' && Number.isSafeInteger(turn) && turn >= 0) return turn
+      return undefined
+    }
+  }
+  return undefined
+}
+
+function startIdempotencyKey(agent: Agent, callId: unknown): string {
+  const turn = currentTurnNumber(agent)
+  return turn === undefined
+    ? `${String(agent.id)}:${String(callId)}`
+    : `${String(agent.id)}:t${turn}:${String(callId)}`
+}
+
 /** Close defineTool's intentionally open parameter root for this authority-sensitive surface. */
 function strictTool(definition: ToolDefinition): ToolDefinition {
   const parameters = definition.parameters as {
@@ -443,6 +488,7 @@ function legalNextActions(snapshot: MissionSnapshot): StatusValue['legalNextActi
         && snapshot.blocked?.resumeStatus === 'REVIEWING'
         && hasSelectedAssuranceProviders
         && snapshot.gate?.kind === 'blocked'
+        && snapshot.gate.reasons.some(reason => reason.code === 'assurance_indeterminate')
         && retryableExternalAssuranceInvocations(snapshot).length === 0
       )
     ) {
@@ -628,9 +674,9 @@ export function apply(ctx: Context): void {
     },
     output: RECEIPT_OUTPUT,
     async execute(args, exec) {
-      const agent = requireAgent(exec, 'mission_start')
+      const agent = requireTopLevelAgent(exec, 'mission_start')
       return receiptValue(await ctx.engineeringControlPlane.start(agent, {
-        idempotencyKey: `${String(agent.id)}:${String(exec.callId)}`,
+        idempotencyKey: startIdempotencyKey(agent, exec.callId),
         objective: args.objective,
         ...args.context === undefined ? {} : { context: args.context },
         ...args.acceptanceCriteria === undefined ? {} : { acceptanceCriteria: args.acceptanceCriteria },
@@ -666,7 +712,7 @@ export function apply(ctx: Context): void {
     },
     output: RECEIPT_OUTPUT,
     async execute(args, exec) {
-      const agent = requireAgent(exec, 'mission_resume')
+      const agent = requireTopLevelAgent(exec, 'mission_resume')
       return receiptValue(await ctx.engineeringControlPlane.resume(agent, {
         missionId: args.missionId,
         expectedRevision: args.expectedRevision,
@@ -686,7 +732,7 @@ export function apply(ctx: Context): void {
     },
     output: RECEIPT_OUTPUT,
     async execute(args, exec) {
-      const agent = requireAgent(exec, 'mission_cancel')
+      const agent = requireTopLevelAgent(exec, 'mission_cancel')
       return receiptValue(await ctx.engineeringControlPlane.cancel(agent, {
         missionId: args.missionId,
         expectedRevision: args.expectedRevision,
@@ -706,7 +752,7 @@ export function apply(ctx: Context): void {
     },
     output: RECEIPT_OUTPUT,
     async execute(args, exec) {
-      const agent = requireAgent(exec, 'mission_rework')
+      const agent = requireTopLevelAgent(exec, 'mission_rework')
       return receiptValue(await ctx.engineeringControlPlane.rework(agent, {
         missionId: args.missionId,
         expectedRevision: args.expectedRevision,
@@ -743,7 +789,7 @@ export function apply(ctx: Context): void {
     },
     output: RECEIPT_OUTPUT,
     async execute(args, exec) {
-      const agent = requireAgent(exec, 'mission_decide')
+      const agent = requireTopLevelAgent(exec, 'mission_decide')
       return receiptValue(await ctx.engineeringControlPlane.decide(agent, {
         missionId: args.missionId,
         expectedRevision: args.expectedRevision,
@@ -765,7 +811,7 @@ export function apply(ctx: Context): void {
       description: '启动受治理的工程 Mission · Start a governed engineering Mission',
       input: { hint: '<objective>' },
       handler: ({ agent, rawInput }) => {
-        if (agent.session.header.origin === 'subagent') {
+        if (isDelegatedAgent(agent)) {
           return {
             kind: 'error',
             text: '/mission 只能在顶层会话中使用 · /mission is available only in a top-level session.',

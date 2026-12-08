@@ -7,6 +7,7 @@ const packageJson = JSON.parse(
   version: string
   private: boolean
   license: string
+  engines?: Record<string, string>
   publishConfig?: { access?: string }
   files?: string[]
   scripts?: Record<string, string>
@@ -27,9 +28,9 @@ function releaseSection(version: string): string {
   return changelog.slice(start, next < 0 ? undefined : next)
 }
 
-describe('v0.2 release package', () => {
+describe('v0.3 release package', () => {
   it('is explicitly publishable under the reviewed license', () => {
-    expect(packageJson.version).toBe('0.2.2')
+    expect(packageJson.version).toBe('0.3.0')
     expect(packageJson.private).toBe(false)
     expect(packageJson.license).toBe('MIT')
     expect(packageJson.publishConfig?.access).toBe('public')
@@ -70,11 +71,16 @@ describe('v0.2 release package', () => {
     expect(eriiDogfoodProfile).toMatch(
       /name: compileall[\s\S]*clients\/typescript\/scripts[\s\S]*experiments\/deepseek-continuity-review/u,
     )
-    expect(eriiDogfoodProfile).toContain('providerVersion: 0.1.0-rc.17')
+    expect(eriiDogfoodProfile).toContain('providerVersion: 0.1.0-rc.18')
     expect(eriiDogfoodProfile).not.toMatch(/[A-Z]:\\/u)
   })
 
-  it('declares the exact Harness versions verified by the joint matrix', () => {
+  it('declares the exact Harness versions verified by the joint matrix and 0.2.1/0.2.2 compatibility', () => {
+    expect(packageJson.engines?.node).toBe('^22.19.0 || >=24.9.0')
+    expect(packageJson.engines?.dsh).toBe('>=0.1.2-alpha.1 <0.3.0-0')
+    expect(packageJson.scripts?.prepare).toContain('tsc -p tsconfig.build.json')
+    expect(bundlePatch).not.toContain('@deepseek-ai/dsh-invariants')
+    expect(packageJson.peerDependencies?.['@deepseek-ai/dsh-invariants']).toBeUndefined()
     const expectedRange = [
       '0.1.2-alpha.1',
       '0.1.2-alpha.2',
@@ -94,12 +100,21 @@ describe('v0.2 release package', () => {
       '0.1.7-rc.2',
       '0.2.0-rc.1',
       '0.2.0-rc.2',
+      '0.2.1-rc.1',
+      '0.2.1-rc.2',
+      '0.2.1-rc.3',
+      '0.2.1-rc.4',
+      '0.2.1-rc.5',
+      '0.2.2-rc.1',
+      '0.2.2-rc.2',
+      '0.2.2-rc.3',
+      '0.2.2-rc.4',
+      '0.2.2-rc.5',
     ].join(' || ')
     for (const name of [
       '@deepseek-ai/dsh-agent',
       '@deepseek-ai/dsh-commands',
       '@deepseek-ai/dsh-home-paths',
-      '@deepseek-ai/dsh-invariants',
       '@deepseek-ai/dsh-llm',
       '@deepseek-ai/dsh-subagent',
       '@deepseek-ai/dsh-subprocess',
@@ -114,8 +129,9 @@ describe('v0.2 release package', () => {
     const previous = releaseSection('0.2.0')
     const published = releaseSection('0.1.11')
 
+    expect(current).toContain('**Breaking:**')
     expect(current).toContain('**Fix:**')
-    expect(current).toContain('0.1.0-rc.17')
+    expect(current).toContain('0.1.0-rc.18')
     expect(previous).toContain('**Breaking:**')
     expect(previous).toContain('0.1.0-rc.15')
     expect(published).toContain('ERII')

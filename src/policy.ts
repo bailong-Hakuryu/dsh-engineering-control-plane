@@ -31,20 +31,19 @@ import type {
 } from './kernel/types.js'
 
 const ROLE_NAMES = ['planner', 'developer', 'tester', 'reviewer'] as const satisfies readonly RoleName[]
+const MAX_TIMEOUT_MS = 2_147_483_647
+const JOURNAL_MODES = new Set<'wal' | 'delete' | 'truncate' | 'persist'>(['wal', 'delete', 'truncate', 'persist'])
 const READ_ONLY_ROLE_TOOLS = new Set([
   'read',
   'read_image',
   'glob',
   'grep',
   'lsp',
-  'web_search',
-  'web_fetch',
   'session_event_read',
   'session_event_search',
   'session_event_trace',
   'session_search',
   'session_trace',
-  'skill',
 ])
 const DEVELOPER_ROLE_TOOLS = new Set([
   ...READ_ONLY_ROLE_TOOLS,
@@ -70,6 +69,7 @@ export interface ResolvedDeploymentConfig {
   readonly gitCommand: string
   readonly gitCommandTimeoutMs: number
   readonly terminationGraceMs: number
+  readonly assuranceCancellationTimeoutMs: number
   readonly database: {
     readonly journalMode: 'wal' | 'delete' | 'truncate' | 'persist'
     readonly busyTimeoutMs: number
@@ -78,6 +78,14 @@ export interface ResolvedDeploymentConfig {
 
 function positiveInteger(name: string, value: number): number {
   if (!Number.isSafeInteger(value) || value < 1) throw new TypeError(`${name} must be a positive safe integer`)
+  return value
+}
+
+function positiveTimeoutMs(name: string, value: number): number {
+  positiveInteger(name, value)
+  if (value > MAX_TIMEOUT_MS) {
+    throw new TypeError(`${name} must not exceed ${MAX_TIMEOUT_MS}ms`)
+  }
   return value
 }
 
@@ -333,6 +341,11 @@ export function resolveDeploymentConfig(config: Config): ResolvedDeploymentConfi
     ),
   }
 
+  const journalMode = config.database?.journalMode ?? 'wal'
+  if (!JOURNAL_MODES.has(journalMode)) {
+    throw new TypeError(`database.journalMode must be one of wal, delete, truncate, persist`)
+  }
+
   return deepFreeze({
     subagentProvider,
     maxSubagentDepth,
@@ -342,11 +355,15 @@ export function resolveDeploymentConfig(config: Config): ResolvedDeploymentConfi
     artifactBudgets,
     designBudgets,
     gitCommand: nonEmpty('gitCommand', config.gitCommand ?? 'git'),
-    gitCommandTimeoutMs: positiveInteger('gitCommandTimeoutMs', config.gitCommandTimeoutMs ?? 30_000),
-    terminationGraceMs: positiveInteger('terminationGraceMs', config.terminationGraceMs ?? 2_000),
+    gitCommandTimeoutMs: positiveTimeoutMs('gitCommandTimeoutMs', config.gitCommandTimeoutMs ?? 30_000),
+    terminationGraceMs: positiveTimeoutMs('terminationGraceMs', config.terminationGraceMs ?? 2_000),
+    assuranceCancellationTimeoutMs: positiveTimeoutMs(
+      'assuranceCancellationTimeoutMs',
+      config.assuranceCancellationTimeoutMs ?? 30_000,
+    ),
     database: {
-      journalMode: config.database?.journalMode ?? 'wal',
-      busyTimeoutMs: positiveInteger('database.busyTimeoutMs', config.database?.busyTimeoutMs ?? 5_000),
+      journalMode,
+      busyTimeoutMs: positiveTimeoutMs('database.busyTimeoutMs', config.database?.busyTimeoutMs ?? 5_000),
     },
   })
 }

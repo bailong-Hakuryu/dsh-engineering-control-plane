@@ -66,7 +66,7 @@ function cancellationEvidence(missionId: string, recordId: string): EvidenceReco
     attempt: 1,
     kind: 'cancellation-repository-state',
     schemaVersion: 1,
-    digest: `sha256:${recordId}`,
+    digest: `sha256:${'b'.repeat(64)}`,
     byteLength: 64,
     relativePath: `${missionId}/attempt-0001/records/${recordId}.json`,
     redacted: false,
@@ -132,72 +132,83 @@ describe('SqliteMissionStore', () => {
     await firstStore.close()
 
     const reopenedStore = await openSqliteMissionStore({ path })
-    const reopenedKernel = createControlPlaneKernel({
-      store: reopenedStore,
-      nextMissionId: () => 'mission-must-not-be-created',
-      now: () => '2026-08-22T16:01:00.000Z',
-      resolveEffectivePolicy: () => policy,
-    })
-    const replay = await reopenedKernel.dispatch({
-      kind: 'start',
-      idempotencyKey: 'durable-idempotency-key',
-      input: { objective: 'A retried payload cannot replace accepted intent' },
-    }, authority)
+    try {
+      const reopenedKernel = createControlPlaneKernel({
+        store: reopenedStore,
+        nextMissionId: () => 'mission-must-not-be-created',
+        now: () => '2026-08-22T16:01:00.000Z',
+        resolveEffectivePolicy: () => policy,
+      })
+      const replay = await reopenedKernel.dispatch({
+        kind: 'start',
+        idempotencyKey: 'durable-idempotency-key',
+        input: { objective: 'Accept exactly once' },
+      }, authority)
 
-    expect(replay).toEqual(original)
-    await expect(reopenedKernel.snapshot(replay.missionId, authority)).resolves.toMatchObject({
-      objective: 'Accept exactly once',
-    })
-    await reopenedStore.close()
+      expect(replay).toEqual(original)
+      await expect(reopenedKernel.dispatch({
+        kind: 'start',
+        idempotencyKey: 'durable-idempotency-key',
+        input: { objective: 'A retried payload cannot replace accepted intent' },
+      }, authority)).rejects.toMatchObject({ code: 'illegal_transition' })
+      await expect(reopenedKernel.snapshot(replay.missionId, authority)).resolves.toMatchObject({
+        objective: 'Accept exactly once',
+      })
+    } finally {
+      await reopenedStore.close()
+    }
   })
 
   it('allows only one connection to mutate an expected revision', async () => {
     const path = await temporaryDatabase()
     const firstStore = await openSqliteMissionStore({ path })
     const secondStore = await openSqliteMissionStore({ path })
-    const firstKernel = createControlPlaneKernel({
-      store: firstStore,
-      nextMissionId: () => 'mission-cas',
-      now: () => '2026-08-22T16:00:00.000Z',
-      resolveEffectivePolicy: () => policy,
-    })
-    const secondKernel = createControlPlaneKernel({
-      store: secondStore,
-      nextMissionId: () => 'unused',
-      now: () => '2026-08-22T16:00:01.000Z',
-      resolveEffectivePolicy: () => policy,
-    })
-    const started = await firstKernel.dispatch({
-      kind: 'start',
-      idempotencyKey: 'cas-start',
-      input: { objective: 'Serialize competing control commands' },
-    }, authority)
+    try {
+      const firstKernel = createControlPlaneKernel({
+        store: firstStore,
+        nextMissionId: () => 'mission-cas',
+        now: () => '2026-08-22T16:00:00.000Z',
+        resolveEffectivePolicy: () => policy,
+      })
+      const secondKernel = createControlPlaneKernel({
+        store: secondStore,
+        nextMissionId: () => 'unused',
+        now: () => '2026-08-22T16:00:01.000Z',
+        resolveEffectivePolicy: () => policy,
+      })
+      const started = await firstKernel.dispatch({
+        kind: 'start',
+        idempotencyKey: 'cas-start',
+        input: { objective: 'Serialize competing control commands' },
+      }, authority)
 
-    const outcomes = await Promise.allSettled([
-      firstKernel.dispatch({
-        kind: 'cancel',
-        missionId: started.missionId,
-        expectedRevision: 1,
-        reason: 'first caller',
-        finalRepositoryEvidence: cancellationEvidence(started.missionId, 'first-final'),
-      }, authority),
-      secondKernel.dispatch({
-        kind: 'cancel',
-        missionId: started.missionId,
-        expectedRevision: 1,
-        reason: 'second caller',
-        finalRepositoryEvidence: cancellationEvidence(started.missionId, 'second-final'),
-      }, authority),
-    ])
+      const outcomes = await Promise.allSettled([
+        firstKernel.dispatch({
+          kind: 'cancel',
+          missionId: started.missionId,
+          expectedRevision: 1,
+          reason: 'first caller',
+          finalRepositoryEvidence: cancellationEvidence(started.missionId, 'first-final'),
+        }, authority),
+        secondKernel.dispatch({
+          kind: 'cancel',
+          missionId: started.missionId,
+          expectedRevision: 1,
+          reason: 'second caller',
+          finalRepositoryEvidence: cancellationEvidence(started.missionId, 'second-final'),
+        }, authority),
+      ])
 
-    expect(outcomes.filter(outcome => outcome.status === 'fulfilled')).toHaveLength(1)
-    const rejected = outcomes.find(outcome => outcome.status === 'rejected')
-    expect(rejected).toMatchObject({
-      status: 'rejected',
-      reason: { code: 'revision_conflict', currentRevision: 2, status: 'CANCELLED' },
-    })
-    await firstStore.close()
-    await secondStore.close()
+      expect(outcomes.filter(outcome => outcome.status === 'fulfilled')).toHaveLength(1)
+      const rejected = outcomes.find(outcome => outcome.status === 'rejected')
+      expect(rejected).toMatchObject({
+        status: 'rejected',
+        reason: { code: 'revision_conflict', currentRevision: 2, status: 'CANCELLED' },
+      })
+    } finally {
+      await firstStore.close()
+      await secondStore.close()
+    }
   })
 
   it('fails closed for newer or foreign current-version stores', async () => {

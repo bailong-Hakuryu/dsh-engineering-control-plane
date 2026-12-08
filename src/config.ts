@@ -63,6 +63,7 @@ export interface Config {
   gitCommand?: string
   gitCommandTimeoutMs?: number
   terminationGraceMs?: number
+  assuranceCancellationTimeoutMs?: number
 }
 
 const stringArray = z.array(z.string())
@@ -146,6 +147,7 @@ export const Config: z<Config> = z.object({
   gitCommand: z.string().default('git'),
   gitCommandTimeoutMs: z.number().default(30_000),
   terminationGraceMs: z.number().default(2_000),
+  assuranceCancellationTimeoutMs: z.number().default(30_000),
 })
 
 export const DEFAULT_DESIGN_BUDGETS: EffectiveDesignBudgets = {

@@ -39,7 +39,7 @@ function finalRepositoryEvidence(
     attempt: 1,
     kind: 'cancellation-repository-state',
     schemaVersion: 1,
-    digest: 'sha256:cancel-final-repository',
+    digest: `sha256:${'a'.repeat(64)}`,
     byteLength: 128,
     relativePath: `${missionId}/attempt-0001/records/${recordId}.json`,
     redacted: false,

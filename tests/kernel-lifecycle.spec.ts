@@ -38,10 +38,19 @@ const phasesToReview: readonly MissionPhase[] = [
   'REVIEWING',
 ]
 
+const REQUIRED_EVIDENCE_KINDS = [
+  'context',
+  'plan',
+  'implementation',
+  'verification',
+  'test-report',
+  'review-report',
+  'final-report',
+] as const
+
 const failedGateInput: GateInput = {
   assuranceResults: [],
-  requiredEvidence: ['context', 'plan', 'implementation', 'test-report', 'review-report']
-    .map(kind => ({ kind, state: 'valid' as const })),
+  requiredEvidence: REQUIRED_EVIDENCE_KINDS.map(kind => ({ kind, state: 'valid' as const })),
   verifications: [
     { category: 'functional', outcome: 'failed' },
     { category: 'negative', outcome: 'passed' },
@@ -220,6 +229,26 @@ describe('ControlPlaneKernel lifecycle', () => {
         to: phase,
       }, authority)).revision
     }
+    for (const [index, kind] of REQUIRED_EVIDENCE_KINDS.entries()) {
+      const recordId = `lifecycle-evidence-${kind}`
+      revision = (await kernel.dispatch({
+        kind: 'record_evidence',
+        missionId: started.missionId,
+        expectedRevision: revision,
+        record: {
+          recordId,
+          missionId: started.missionId,
+          attempt: 1,
+          kind,
+          schemaVersion: 1,
+          digest: `sha256:${String(index + 1).padStart(64, '0')}`,
+          byteLength: 128,
+          relativePath: `${started.missionId}/attempt-0001/records/${recordId}.json`,
+          redacted: false,
+          createdAt: '2026-08-22T14:00:00.000Z',
+        },
+      }, authority)).revision
+    }
     revision = (await kernel.dispatch({
       kind: 'decide_gate',
       missionId: started.missionId,
@@ -234,7 +263,7 @@ describe('ControlPlaneKernel lifecycle', () => {
       instructions: 'Address the functional regression without weakening checks.',
     }, authority)
 
-    expect(reworked).toMatchObject({ revision: 8, status: 'PLANNING', attempt: 2 })
+    expect(reworked).toMatchObject({ revision: revision + 1, status: 'PLANNING', attempt: 2 })
     await expect(kernel.snapshot(started.missionId, authority)).resolves.toMatchObject({
       inputRecords: [
         { sequence: 1, kind: 'initial' },

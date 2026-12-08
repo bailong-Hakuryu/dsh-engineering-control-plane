@@ -101,7 +101,13 @@ export function parseAssuranceProviderConfigurationV1(
   if (entries.length > 32) throw new TypeError('Assurance Provider configuration exceeds 32 fields')
   const configuration: Record<string, string> = {}
   for (const [key, item] of entries.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)) {
-    if (!PROVIDER_CONFIGURATION_KEY.test(key) || SENSITIVE_CONFIGURATION_KEY.test(key)) {
+    if (
+      !PROVIDER_CONFIGURATION_KEY.test(key)
+      || SENSITIVE_CONFIGURATION_KEY.test(key)
+      || key in Object.prototype
+      || key === '__proto__'
+      || key === 'prototype'
+    ) {
       throw new TypeError(`Assurance Provider configuration key '${key}' is not allowed`)
     }
     if (

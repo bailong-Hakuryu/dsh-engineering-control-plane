@@ -42,19 +42,19 @@ Mission 只按单向阶段推进；角色输出、验证结果、外部 Assuranc
 
 ### 3 分钟最短安装（Harness Web）
 
-要求 Node.js <code>^22.19.0 || >=24.0.0</code>，以及可用的 DeepSeek Harness CLI。先安装 Control Plane，再安装可选的 Security Assurance Provider：
+要求 Node.js <code>^22.19.0 || >=24.9.0</code>（Harness <code>0.2.2+</code> 要求 Node.js <code>>=24.9.0</code>），以及可用的 DeepSeek Harness CLI。Control Plane 与可选的 Security Assurance 插件均可独立安装，也可按任意顺序联合安装：
 
 1. 下载对应 Release 的 tarball。
 2. 用下面的命令安装并检查最终组合。
 3. 在目标 Git 仓库目录启动 Harness Web。
 
 ~~~powershell
-dsh plugin --profile web add D:\Downloads\dsh-engineering-control-plane-0.2.2.tgz
+dsh plugin --profile web add D:\Downloads\dsh-engineering-control-plane-0.3.0.tgz
 dsh --profile web --dump-config
 dsh web
 ~~~
 
-从 GitHub 下载：[v0.2.2 Release](https://github.com/bailong-Hakuryu/dsh-engineering-control-plane/releases/tag/v0.2.2)。如果两个插件一起使用，Control Plane 必须先安装，因为它提供共享的不变量注册表。
+从 GitHub 下载：[v0.3.0 Release](https://github.com/bailong-Hakuryu/dsh-engineering-control-plane/releases/tag/v0.3.0)。两个插件均不依赖已移除的旧版运行时不变量注册表，因此无论是单独使用还是联合使用，安装顺序没有先后限制。
 
 默认配置会把 Harness 启动时的当前工作目录绑定为 <code>current-workspace</code>，并按仓库自己的 <code>package.json</code> 运行三个脚本：<code>test</code>（必需，缺失即验证失败）、<code>typecheck</code> 与 <code>build</code>（仓库未定义时记为不适用）。包管理器依次取 <code>packageManager</code> 字段、锁文件，默认为 npm；验证时绝不先安装依赖，因此不会触发仓库的 <code>postinstall</code> 等安装钩子，依赖需事先装好（ADR 0094）。
 
@@ -164,13 +164,13 @@ $DSH_HOME/control-plane/
 
 两个插件不共享 SQLite、可写 Evidence 目录、事务句柄或 Kernel 对象。
 
-### 0.2.0 升级说明
+### 0.3.0 升级说明
 
-此版本包含公共入口的不兼容变更：原先从 <code>dsh-engineering-control-plane/client</code> 导入投影缓存的调用方，必须改为 <code>dsh-engineering-control-plane/projection</code>；<code>./client</code> 现在仅供 Harness 加载 Web 工具卡片。当前 0.2.2 的双插件默认组合精确绑定 Security Assurance <code>0.1.0-rc.17</code>。
+0.3.0 将 Mission Store 升级至 SQLite Schema 3（单向迁移，0.2.2 无法打开 Schema 3 数据库）并更新了 `MissionStore.update` 契约，同时移除上游已删的 `@deepseek-ai/dsh-invariants` 依赖，全面适配 Harness `0.2.1` / `0.2.2`（`0.2.2+` 需 Node.js `>=24.9.0`）；双插件默认组合精确绑定 Security Assurance <code>0.1.0-rc.18</code>。若仍从 0.1.x 升级，请同时将投影缓存导入路径从 <code>dsh-engineering-control-plane/client</code> 改为 <code>dsh-engineering-control-plane/projection</code>（<code>./client</code> 仅供 Harness 加载 Web 工具卡片）。
 
 ### 当前边界
 
-- 当前发布包面向 Harness <code>0.1.2-alpha.1</code>（主目标），并声明兼容 <code>0.1.2-alpha.2</code> 至 <code>0.1.2-rc.1</code>、<code>0.1.3-alpha.1</code>、<code>0.1.3-alpha.2</code>、<code>0.1.5-alpha.1</code>、<code>0.1.5-alpha.2</code>、<code>0.1.5-rc.1</code>、<code>0.1.5-rc.2</code>、<code>0.1.5-rc.3</code>、<code>0.1.7-alpha.2</code>、<code>0.1.7-rc.1</code>、<code>0.1.7-rc.2</code>、<code>0.2.0-rc.1</code> 与 <code>0.2.0-rc.2</code>；该显式已验证集合由 Security Assurance 仓的 [Harness Compatibility](https://github.com/bailong-Hakuryu/dsh-security-assurance/actions/workflows/harness-compat.yml) 双插件矩阵每日验证，Harness 仍处于开发预览阶段。
+- 当前发布包面向 Harness <code>0.1.2-alpha.1</code>（主开发基线），并通过 <code>engines.dsh: "&gt;=0.1.2-alpha.1 &lt;0.3.0-0"</code> 与精确 <code>peerDependencies</code> 声明兼容 <code>0.1.2-alpha.2</code> 至 <code>0.1.2-rc.1</code>、<code>0.1.3-alpha.1</code>、<code>0.1.3-alpha.2</code>、<code>0.1.5-alpha.1</code>、<code>0.1.5-alpha.2</code>、<code>0.1.5-rc.1</code>、<code>0.1.5-rc.2</code>、<code>0.1.5-rc.3</code>、<code>0.1.7-alpha.2</code>、<code>0.1.7-rc.1</code>、<code>0.1.7-rc.2</code>、<code>0.2.0-rc.1</code>、<code>0.2.0-rc.2</code>、<code>0.2.1-rc.1</code> 至 <code>0.2.1-rc.5</code> 以及 <code>0.2.2-rc.1</code> 至 <code>0.2.2-rc.5</code>（其中 <code>0.2.2+</code> 需在 Node.js <code>>=24.9.0</code> 下运行）；该显式已验证集合由 Security Assurance 仓的 [Harness Compatibility](https://github.com/bailong-Hakuryu/dsh-security-assurance/actions/workflows/harness-compat.yml) 双插件矩阵验证，Harness 仍处于开发预览阶段。
 - 默认验证配置面向 Node 项目的 <code>package.json</code> 脚本；其他构建系统需要在宿主 Profile 中替换完整的 repository/config 行。
 - <code>projection</code> 是投影缓存，不是浏览器端 Mission Store；传输和 UI 由宿主集成。
 - 在 Harness Web 中，六个 Mission 工具的调用显示为专用卡片：一行标题与摘要，配以状态、门禁和阻塞原因标签，展开后可查看分支、角色、保障结果、待决设计问题（选项、推荐答案与回复方式）和可执行操作。卡片只读取会话中已有的工具调用记录，不调用服务、不持有权限。
@@ -189,7 +189,7 @@ pnpm pack:profile-smoke
 pnpm release:check
 ~~~
 
-当前 <code>main</code> 分支发布门禁已通过：36 个测试文件、177 个测试，并覆盖静态检查、类型检查、构建、打包以及 fresh Harness Profile 安装与 Web 探针。公开 CI 在 Ubuntu、macOS 和 Windows 上重复该门禁。
+当前 <code>main</code> 分支发布门禁覆盖 43 个测试文件、296 个测试，并包含静态检查、类型检查、构建、打包以及 fresh Harness Profile 安装与 Web 探针。公开 CI 在 Ubuntu、macOS 和 Windows 的 Node 22 与 Node 24 矩阵上重复该门禁。
 
 设计依据和完整决策记录见：[CONTEXT.md](CONTEXT.md)、[docs/adr/](docs/adr/)、[docs/implementation-specification.md](docs/implementation-specification.md)。安全问题请参阅 [SECURITY.md](SECURITY.md)。
 
@@ -223,19 +223,19 @@ If an agent can change code but cannot answer who changed it, what was frozen be
 
 ## Three-minute install in Harness Web
 
-Requires Node.js <code>^22.19.0 || >=24.0.0</code> and the DeepSeek Harness CLI:
+Requires Node.js <code>^22.19.0 || >=24.9.0</code> (Harness <code>0.2.2+</code> requires Node.js <code>>=24.9.0</code>) and the DeepSeek Harness CLI:
 
 1. Download the tarball from the matching Release.
 2. Install it and inspect the composed profile with the commands below.
 3. Start Harness Web from the Git repository you want to govern.
 
 ~~~powershell
-dsh plugin --profile web add D:\Downloads\dsh-engineering-control-plane-0.2.2.tgz
+dsh plugin --profile web add D:\Downloads\dsh-engineering-control-plane-0.3.0.tgz
 dsh --profile web --dump-config
 dsh web
 ~~~
 
-Download the package from the [v0.2.2 Release](https://github.com/bailong-Hakuryu/dsh-engineering-control-plane/releases/tag/v0.2.2). Install this plugin before Security Assurance when using both, because it supplies the shared invariant registry. The launcher working directory becomes <code>current-workspace</code>. Default checks run the repository's own <code>package.json</code> scripts: <code>test</code> is required (missing fails verification), while <code>typecheck</code> and <code>build</code> count only where defined. The package manager comes from the <code>packageManager</code> field, then the lockfile, else npm, and verification never installs first, so the repository's <code>postinstall</code> and other install hooks never run; install dependencies beforehand (ADR 0094).
+Download the package from the [v0.3.0 Release](https://github.com/bailong-Hakuryu/dsh-engineering-control-plane/releases/tag/v0.3.0). Control Plane and Security Assurance can be installed independently or together in any order without mounting the removed legacy runtime-invariants package. The launcher working directory becomes <code>current-workspace</code>. Default checks run the repository's own <code>package.json</code> scripts: <code>test</code> is required (missing fails verification), while <code>typecheck</code> and <code>build</code> count only where defined. The package manager comes from the <code>packageManager</code> field, then the lockfile, else npm, and verification never installs first, so the repository's <code>postinstall</code> and other install hooks never run; install dependencies beforehand (ADR 0094).
 
 Python/uv repositories can start from the packaged
 [`profiles/erii-python.cordis.patch.example.yml`](profiles/erii-python.cordis.patch.example.yml).
@@ -277,9 +277,9 @@ dsh-control-plane doctor --pretty
 
 The doctor checks SQLite identity, schema, leases, Evidence references, digest bindings, and that Decision Message consumption records match every Design Ledger, without creating, repairing, migrating, clearing, or deleting state. Exit codes are <code>0</code> (pass), <code>1</code> (issue found), and <code>2</code> (invocation failure).
 
-## Upgrading to 0.2.0
+## Upgrading to 0.3.0
 
-Breaking export migration: import the projection cache from `dsh-engineering-control-plane/projection`, not `dsh-engineering-control-plane/client`. The `./client` export is now reserved for Harness Web tool cards. In 0.2.2 the default dual-plugin composition binds Security Assurance `0.1.0-rc.17` exactly.
+0.3.0 introduces a one-way SQLite schema 3 migration (unreadable by 0.2.2), updates the `MissionStore.update` contract, drops the removed upstream `@deepseek-ai/dsh-invariants` peer, and adds Harness `0.2.1` / `0.2.2` compatibility (`>=24.9.0` Node.js for `0.2.2+`). The default dual-plugin composition binds Security Assurance `0.1.0-rc.18` exactly. (Callers upgrading from 0.1.x must also import the projection cache from `dsh-engineering-control-plane/projection`, not `dsh-engineering-control-plane/client`.)
 
 ## Public entries
 
@@ -292,7 +292,7 @@ Breaking export migration: import the projection cache from `dsh-engineering-con
 
 When Security Assurance is selected, the Control Plane freezes the baseline HEAD, Git-status fingerprint, and byte-exact produced-change fingerprint into the post-implementation execution Subject. The Provider can independently verify the exact Mission output without receiving a repository path.
 
-The current package targets Harness <code>0.1.2-alpha.1</code> and declares the exact additional verified versions <code>0.1.2-alpha.2</code> through <code>0.1.2-rc.1</code>, <code>0.1.3-alpha.1</code>, <code>0.1.3-alpha.2</code>, <code>0.1.5-alpha.1</code>, <code>0.1.5-alpha.2</code>, <code>0.1.5-rc.1</code>, <code>0.1.5-rc.2</code>, <code>0.1.5-rc.3</code>, <code>0.1.7-alpha.2</code>, <code>0.1.7-rc.1</code>, <code>0.1.7-rc.2</code>, <code>0.2.0-rc.1</code>, and <code>0.2.0-rc.2</code>. The Security Assurance-owned [Harness Compatibility](https://github.com/bailong-Hakuryu/dsh-security-assurance/actions/workflows/harness-compat.yml) matrix verifies this closed set.
+The current package targets Harness <code>0.1.2-alpha.1</code> as its local development baseline and declares compatibility via <code>engines.dsh: "&gt;=0.1.2-alpha.1 &lt;0.3.0-0"</code> and exact <code>peerDependencies</code> covering <code>0.1.2-alpha.2</code> through <code>0.1.2-rc.1</code>, <code>0.1.3-alpha.1</code>, <code>0.1.3-alpha.2</code>, <code>0.1.5-alpha.1</code>, <code>0.1.5-alpha.2</code>, <code>0.1.5-rc.1</code>, <code>0.1.5-rc.2</code>, <code>0.1.5-rc.3</code>, <code>0.1.7-alpha.2</code>, <code>0.1.7-rc.1</code>, <code>0.1.7-rc.2</code>, <code>0.2.0-rc.1</code>, <code>0.2.0-rc.2</code>, <code>0.2.1-rc.1</code> through <code>0.2.1-rc.5</code>, and <code>0.2.2-rc.1</code> through <code>0.2.2-rc.5</code> (with Node.js <code>>=24.9.0</code> required for <code>0.2.2+</code>). The Security Assurance-owned [Harness Compatibility](https://github.com/bailong-Hakuryu/dsh-security-assurance/actions/workflows/harness-compat.yml) matrix verifies this closed set.
 
 ## Development
 
@@ -307,7 +307,7 @@ pnpm pack:profile-smoke
 pnpm release:check
 ~~~
 
-The current <code>main</code> branch gate passes 36 test files and 177 tests, plus linting, typecheck, build, packaging, a fresh Harness Profile installation, and a live Web probe. Public CI repeats the gate on Ubuntu, macOS, and Windows. The [Harness Compatibility](https://github.com/bailong-Hakuryu/dsh-security-assurance/actions/workflows/harness-compat.yml) workflow also validates the dual-plugin matrix against the declared Harness versions. See [CONTEXT.md](CONTEXT.md), [docs/adr/](docs/adr/), and [SECURITY.md](SECURITY.md) for the domain model, decisions, and security policy.
+The current <code>main</code> branch gate covers 43 test files and 296 tests, plus linting, typecheck, build, packaging, a fresh Harness Profile installation, and a live Web probe. Public CI repeats the gate across Ubuntu, macOS, and Windows on Node 22 and Node 24. The [Harness Compatibility](https://github.com/bailong-Hakuryu/dsh-security-assurance/actions/workflows/harness-compat.yml) workflow also validates the dual-plugin matrix against the declared Harness versions. See [CONTEXT.md](CONTEXT.md), [docs/adr/](docs/adr/), and [SECURITY.md](SECURITY.md) for the domain model, decisions, and security policy.
 
 </details>
 

@@ -18,7 +18,7 @@
         verificationProfile: erii-python
         assuranceProviders:
           - providerId: dsh/security-assurance
-            providerVersion: 0.1.0-rc.17
+            providerVersion: 0.1.0-rc.18
             activation: when-available
             configuration:
               repositoryBindingId: erii-dogfood-ascii
@@ -42,43 +42,43 @@
             mode: commands
             commands:
               - name: lifecycle-backup-restore
-                argv: [uv, run, --isolated, --offline, --frozen, --extra, dev, --python, !!js process.env.DSH_ERII_PYTHON, python, -m, pytest, -q, --confcutdir=tests, !!js '"--basetemp=" + process.env.DSH_ERII_TEMP_ROOT + "/lifecycle"', tests/test_lifecycle_backup_restore.py]
+                argv: [uv, run, --isolated, --offline, --frozen, --extra, dev, --python, !!js '(() => { const v = process.env.DSH_ERII_PYTHON; if (!v) throw new Error("DSH_ERII_PYTHON must be set"); return v; })()', python, -B, -m, pytest, -q, --confcutdir=tests, -o, !!js '(() => { const v = process.env.DSH_ERII_TEMP_ROOT; if (!v) throw new Error("DSH_ERII_TEMP_ROOT must be set"); return "cache_dir=" + v + "/pytest-cache"; })()', !!js '(() => { const v = process.env.DSH_ERII_TEMP_ROOT; if (!v) throw new Error("DSH_ERII_TEMP_ROOT must be set"); return "--basetemp=" + v + "/lifecycle"; })()', tests/test_lifecycle_backup_restore.py]
                 timeoutMs: 180000
                 # Windows exposes TEMP/TMP, while POSIX hosts use their default
                 # temporary directory; never require an absent platform name.
                 environmentNames: !!js 'process.platform === "win32" ? ["PATH", "PATHEXT", "UV_CACHE_DIR", "TEMP", "TMP"] : ["PATH", "UV_CACHE_DIR"]'
               - name: pytest
-                argv: [uv, run, --isolated, --offline, --frozen, --extra, dev, --python, !!js process.env.DSH_ERII_PYTHON, python, -m, pytest, -q, --confcutdir=tests, !!js '"--basetemp=" + process.env.DSH_ERII_TEMP_ROOT + "/pytest"', tests]
+                argv: [uv, run, --isolated, --offline, --frozen, --extra, dev, --python, !!js '(() => { const v = process.env.DSH_ERII_PYTHON; if (!v) throw new Error("DSH_ERII_PYTHON must be set"); return v; })()', python, -B, -m, pytest, -q, --confcutdir=tests, -o, !!js '(() => { const v = process.env.DSH_ERII_TEMP_ROOT; if (!v) throw new Error("DSH_ERII_TEMP_ROOT must be set"); return "cache_dir=" + v + "/pytest-cache"; })()', !!js '(() => { const v = process.env.DSH_ERII_TEMP_ROOT; if (!v) throw new Error("DSH_ERII_TEMP_ROOT must be set"); return "--basetemp=" + v + "/pytest"; })()', tests]
                 timeoutMs: 300000
                 environmentNames: !!js 'process.platform === "win32" ? ["PATH", "PATHEXT", "UV_CACHE_DIR", "TEMP", "TMP"] : ["PATH", "UV_CACHE_DIR"]'
               - name: pytest-deepseek-continuity-review
-                argv: [uv, run, --isolated, --offline, --frozen, --extra, dev, --python, !!js process.env.DSH_ERII_PYTHON, python, -m, pytest, -q, experiments/deepseek-continuity-review/tests]
+                argv: [uv, run, --isolated, --offline, --frozen, --extra, dev, --python, !!js '(() => { const v = process.env.DSH_ERII_PYTHON; if (!v) throw new Error("DSH_ERII_PYTHON must be set"); return v; })()', python, -B, -m, pytest, -q, -o, !!js '(() => { const v = process.env.DSH_ERII_TEMP_ROOT; if (!v) throw new Error("DSH_ERII_TEMP_ROOT must be set"); return "cache_dir=" + v + "/pytest-cache"; })()', !!js '(() => { const v = process.env.DSH_ERII_TEMP_ROOT; if (!v) throw new Error("DSH_ERII_TEMP_ROOT must be set"); return "--basetemp=" + v + "/continuity"; })()', experiments/deepseek-continuity-review/tests]
                 timeoutMs: 180000
                 environmentNames: !!js 'process.platform === "win32" ? ["PATH", "PATHEXT", "UV_CACHE_DIR", "TEMP", "TMP"] : ["PATH", "UV_CACHE_DIR"]'
           negative:
             mode: commands
             commands:
               - name: check-secrets
-                argv: [uv, run, --isolated, --offline, --frozen, --extra, dev, --python, !!js process.env.DSH_ERII_PYTHON, python, scripts/check_secrets.py]
+                argv: [uv, run, --isolated, --offline, --frozen, --extra, dev, --python, !!js '(() => { const v = process.env.DSH_ERII_PYTHON; if (!v) throw new Error("DSH_ERII_PYTHON must be set"); return v; })()', python, -B, scripts/check_secrets.py]
                 timeoutMs: 180000
                 environmentNames: !!js 'process.platform === "win32" ? ["PATH", "PATHEXT", "UV_CACHE_DIR", "TEMP", "TMP"] : ["PATH", "UV_CACHE_DIR"]'
               - name: ruff
-                argv: [uv, run, --isolated, --offline, --frozen, --extra, dev, --python, !!js process.env.DSH_ERII_PYTHON, ruff, check, erii, tests, examples, benchmarks, scripts, clients/typescript/scripts, experiments/deepseek-continuity-review]
+                argv: [uv, run, --isolated, --offline, --frozen, --extra, dev, --python, !!js '(() => { const v = process.env.DSH_ERII_PYTHON; if (!v) throw new Error("DSH_ERII_PYTHON must be set"); return v; })()', ruff, check, --cache-dir, !!js '(() => { const v = process.env.DSH_ERII_TEMP_ROOT; if (!v) throw new Error("DSH_ERII_TEMP_ROOT must be set"); return v + "/ruff-cache"; })()', erii, tests, examples, benchmarks, scripts, clients/typescript/scripts, experiments/deepseek-continuity-review]
                 timeoutMs: 180000
                 environmentNames: !!js 'process.platform === "win32" ? ["PATH", "PATHEXT", "UV_CACHE_DIR", "TEMP", "TMP"] : ["PATH", "UV_CACHE_DIR"]'
           regression:
             mode: commands
             commands:
               - name: refactoring-inventory
-                argv: [uv, run, --isolated, --offline, --frozen, --extra, dev, --python, !!js process.env.DSH_ERII_PYTHON, python, scripts/refactoring_inventory.py, --check]
+                argv: [uv, run, --isolated, --offline, --frozen, --extra, dev, --python, !!js '(() => { const v = process.env.DSH_ERII_PYTHON; if (!v) throw new Error("DSH_ERII_PYTHON must be set"); return v; })()', python, -B, scripts/refactoring_inventory.py, --check]
                 timeoutMs: 180000
                 environmentNames: !!js 'process.platform === "win32" ? ["PATH", "PATHEXT", "UV_CACHE_DIR", "TEMP", "TMP"] : ["PATH", "UV_CACHE_DIR"]'
               - name: compileall
-                argv: [uv, run, --isolated, --offline, --frozen, --extra, dev, --python, !!js process.env.DSH_ERII_PYTHON, python, -m, compileall, -q, erii, examples, tests, benchmarks, scripts, clients/typescript/scripts, experiments/deepseek-continuity-review]
+                argv: [uv, run, --isolated, --offline, --frozen, --extra, dev, --python, !!js '(() => { const v = process.env.DSH_ERII_PYTHON; if (!v) throw new Error("DSH_ERII_PYTHON must be set"); return v; })()', python, -B, -m, compileall, -q, erii, examples, tests, benchmarks, scripts, clients/typescript/scripts, experiments/deepseek-continuity-review]
                 timeoutMs: 180000
                 environmentNames: !!js 'process.platform === "win32" ? ["PATH", "PATHEXT", "UV_CACHE_DIR", "TEMP", "TMP"] : ["PATH", "UV_CACHE_DIR"]'
               - name: build
-                argv: [uv, build, --offline, --python, !!js process.env.DSH_ERII_PYTHON, --out-dir, !!js 'process.env.DSH_ERII_TEMP_ROOT + "/build"', .]
+                argv: [uv, build, --offline, --python, !!js '(() => { const v = process.env.DSH_ERII_PYTHON; if (!v) throw new Error("DSH_ERII_PYTHON must be set"); return v; })()', --out-dir, !!js '(() => { const v = process.env.DSH_ERII_TEMP_ROOT; if (!v) throw new Error("DSH_ERII_TEMP_ROOT must be set"); return v + "/build"; })()', .]
                 timeoutMs: 180000
                 environmentNames: !!js 'process.platform === "win32" ? ["PATH", "PATHEXT", "UV_CACHE_DIR", "TEMP", "TMP"] : ["PATH", "UV_CACHE_DIR"]'
           security:

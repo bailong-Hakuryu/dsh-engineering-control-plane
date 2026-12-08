@@ -48,7 +48,15 @@ const policy: EffectivePolicy = {
 
 const failedGateInput: GateInput = {
   assuranceResults: [],
-  requiredEvidence: [],
+  requiredEvidence: [
+    'context',
+    'plan',
+    'implementation',
+    'verification',
+    'test-report',
+    'review-report',
+    'final-report',
+  ].map(kind => ({ kind, state: 'valid' as const })),
   verifications: [
     { category: 'functional', outcome: 'failed' },
     { category: 'negative', outcome: 'passed' },
@@ -109,9 +117,13 @@ describe('MissionRunner Rework context', () => {
     }
 
     const priorEvidence = [
+      { kind: 'context', payload: { marker: 'prior context evidence' } },
       { kind: 'plan', payload: { summary: 'Original plan', steps: ['change parser'] } },
       { kind: 'implementation', payload: { marker: 'prior implementation evidence' } },
+      { kind: 'verification', payload: { marker: 'prior verification evidence' } },
+      { kind: 'test-report', payload: { marker: 'prior test report evidence' } },
       { kind: 'review-report', payload: { marker: 'prior review evidence' } },
+      { kind: 'final-report', payload: { marker: 'prior final report evidence' } },
     ] as const
     for (const item of priorEvidence) {
       const record = await evidenceStore.publish({
@@ -208,10 +220,14 @@ describe('MissionRunner Rework context', () => {
       plan: { summary: 'Original plan', steps: ['change parser'] },
     })
     expect(prompt.priorAttempt.evidence.map(item => item.record.kind)).toEqual([
+      'context',
       'plan',
       'implementation',
+      'verification',
+      'test-report',
       'review-report',
+      'final-report',
     ])
-    expect(prompt.priorAttempt.evidence[1]?.payload).toEqual({ marker: 'prior implementation evidence' })
+    expect(prompt.priorAttempt.evidence[2]?.payload).toEqual({ marker: 'prior implementation evidence' })
   })
 })

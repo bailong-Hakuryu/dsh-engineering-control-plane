@@ -76,16 +76,20 @@ export function MissionToolCard(props: MissionToolCardProps): ReactNode {
     className: model.state === 'error' ? 'dcp-tc-summary dcp-tc-error' : 'dcp-tc-summary',
     title: summary,
   }, summary),
-  ...model.chips.map(chip => h('span', { className: 'dcp-tc-chip', 'data-tone': chip.tone }, render(chip.label, t))),
+  ...model.chips.map((chip, index) => h('span', {
+    key: `chip-${index}-${chip.tone}`,
+    className: 'dcp-tc-chip',
+    'data-tone': chip.tone,
+  }, render(chip.label, t))),
   chevron())
   if (!open) return h('div', { className: 'dcp-tc', 'data-state': model.state, 'data-tool': props.toolName }, header)
   const body = h('div', { className: 'dcp-tc-body' },
     model.fields.length === 0
       ? null
       : h('dl', { className: 'dcp-tc-fields' },
-          ...model.fields.flatMap(field => [
-            h('dt', null, render(field.label, t)),
-            h('dd', null, render(field.value, t)),
+          ...model.fields.flatMap((field, index) => [
+            h('dt', { key: `dt-${index}` }, render(field.label, t)),
+            h('dd', { key: `dd-${index}` }, render(field.value, t)),
           ])),
     h('div', { className: 'dcp-tc-actions' },
       h('button', {

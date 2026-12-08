@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { link, mkdir, open, readFile, unlink } from 'node:fs/promises'
+import { constants as fsConstants } from 'node:fs'
+import { link, lstat, mkdir, open, realpath, rename, unlink } from 'node:fs/promises'
 import { posix, resolve, sep } from 'node:path'
 import type { EvidenceRecord } from '../kernel/types.js'
 
@@ -343,12 +344,55 @@ async function publishImmutableFile(
   try {
     await link(temporaryPath, finalPath)
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'EEXIST') {
       throw new EvidenceStoreError('record_exists', collisionMessage, { cause: error })
+    }
+    if (code === 'EPERM' || code === 'EXDEV' || code === 'ENOTSUP') {
+      // Fall back to atomic exclusive creation on filesystems or sandboxes
+      // that disallow hardlinks while preserving strict no-overwrite semantics.
+      let directHandle
+      try {
+        directHandle = await open(finalPath, 'wx', 0o600)
+        await directHandle.writeFile(bytes)
+        await directHandle.sync()
+        return
+      } catch (fallbackError) {
+        if ((fallbackError as NodeJS.ErrnoException).code === 'EEXIST') {
+          throw new EvidenceStoreError('record_exists', collisionMessage, { cause: fallbackError })
+        }
+        throw fallbackError
+      } finally {
+        await directHandle?.close()
+      }
     }
     throw error
   } finally {
     await unlink(temporaryPath).catch(() => {})
+  }
+}
+
+/** Publish a non-authoritative Markdown/diff view atomically via temp file + rename. */
+async function publishViewFile(
+  finalPath: string,
+  bytes: Uint8Array,
+  identifier: string,
+): Promise<void> {
+  const directory = resolve(finalPath, '..')
+  await mkdir(directory, { recursive: true, mode: 0o700 })
+  const temporaryPath = resolve(directory, `.${identifier}.${randomUUID()}.tmp`)
+  const handle = await open(temporaryPath, 'wx', 0o600)
+  try {
+    await handle.writeFile(bytes)
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+  try {
+    await rename(temporaryPath, finalPath)
+  } catch (error) {
+    await unlink(temporaryPath).catch(() => {})
+    throw error
   }
 }
 
@@ -442,11 +486,10 @@ export class FilesystemEvidenceStore {
         `attempt-${String(input.attempt).padStart(4, '0')}`,
         viewName,
       )
-      await publishImmutableFile(
+      await publishViewFile(
         this.resolveRecordPath(viewRelativePath),
         viewBytes,
         `${recordId}-view`,
-        `Evidence View '${viewRelativePath}' already exists`,
       )
     }
     return record
@@ -469,14 +512,48 @@ export class FilesystemEvidenceStore {
   }
 
   private async loadEnvelope(record: EvidenceRecord): Promise<EvidenceEnvelope> {
+    assertSafeSegment(record.missionId, 'missionId')
+    assertSafeSegment(record.recordId, 'recordId')
+    const expectedRelativePath = posix.join(
+      record.missionId,
+      `attempt-${String(record.attempt).padStart(4, '0')}`,
+      'records',
+      `${record.recordId}.json`,
+    )
+    if (record.relativePath !== expectedRelativePath) {
+      throw new EvidenceStoreError('corrupt_evidence', `Evidence Record '${record.recordId}' relativePath does not match canonical layout`)
+    }
+    const targetPath = this.resolveRecordPath(record.relativePath)
     let text: string
+    let handle
     try {
-      text = await readFile(this.resolveRecordPath(record.relativePath), 'utf8')
+      const canonicalRoot = await realpath(this.root)
+      const targetInfo = await lstat(targetPath)
+      if (targetInfo.isSymbolicLink() || !targetInfo.isFile()) {
+        throw new EvidenceStoreError('corrupt_evidence', `Evidence Record '${record.recordId}' is not a regular file`)
+      }
+      const canonicalTarget = await realpath(targetPath)
+      if (canonicalTarget !== canonicalRoot && !canonicalTarget.startsWith(`${canonicalRoot}${sep}`)) {
+        throw new EvidenceStoreError('corrupt_evidence', 'Evidence path escapes the canonical root')
+      }
+      const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0)
+      handle = await open(targetPath, openFlags)
+      const metadata = await handle.stat()
+      if (!metadata.isFile()) {
+        throw new EvidenceStoreError('corrupt_evidence', `Evidence Record '${record.recordId}' is not a regular file`)
+      }
+      if (metadata.size > this.maxRecordBytes) {
+        throw new EvidenceStoreError('corrupt_evidence', `Evidence Record '${record.recordId}' exceeds maximum record size`)
+      }
+      text = await handle.readFile({ encoding: 'utf8' })
     } catch (error) {
+      if (error instanceof EvidenceStoreError) throw error
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         throw new EvidenceStoreError('missing_evidence', `Evidence Record '${record.recordId}' is missing`, { cause: error })
       }
       throw new EvidenceStoreError('corrupt_evidence', `Evidence Record '${record.recordId}' cannot be read`, { cause: error })
+    } finally {
+      await handle?.close()
     }
 
     let parsed: unknown

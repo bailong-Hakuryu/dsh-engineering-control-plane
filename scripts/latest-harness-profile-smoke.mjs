@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
-import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { runInNewContext } from 'node:vm'
 
 const execute = promisify(execFile)
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -80,8 +81,38 @@ async function assertToolCardClientServed(html, pageUrl, cookie, packageName) {
     signal: AbortSignal.timeout(15_000),
   })
   assert.equal(served.ok, true, `${packageName} client bundle returned HTTP ${served.status}`)
-  const factoryHead = /window\.__ModuleLoader__\.load\(\{\s*id: "([^"]+)"/u.exec(await served.text())
+  const bundleSource = await served.text()
+  const factoryHead = /window\.__ModuleLoader__\.load\(\{\s*id: "([^"]+)"/u.exec(bundleSource)
   assert.equal(factoryHead?.[1], packageName, `${packageName} client bundle is not a loader factory artifact`)
+  const registrations = []
+  runInNewContext(bundleSource, {
+    window: { __ModuleLoader__: { load: (entry) => registrations.push(entry) } },
+  })
+  assert.equal(registrations.length, 1, `${packageName} client bundle must register one module`)
+  const clientExports = registrations[0].factory((id) => {
+    if (id === 'react') return { createElement: () => null, useState: (value) => [value, () => {}] }
+    throw new Error(`unexpected web-client module request: ${id}`)
+  })
+  const registeredCards = []
+  clientExports.apply({
+    effect: (fn) => { fn() },
+    slots: {
+      inject: (_slot, register) => register(),
+      register: (options) => {
+        registeredCards.push(options.key)
+        return () => {}
+      },
+    },
+    locale: { register: () => () => {} },
+  })
+  assert.deepEqual(registeredCards.sort(), [
+    'mission_cancel',
+    'mission_decide',
+    'mission_resume',
+    'mission_rework',
+    'mission_start',
+    'mission_status',
+  ])
 }
 
 async function bootAndProbeWeb() {
@@ -138,6 +169,23 @@ async function bootAndProbeWeb() {
           const body = await response.text()
           assert.match(body, /<html|<!doctype html/iu)
           await assertToolCardClientServed(body, url, cookie, 'dsh-engineering-control-plane')
+          const dbPath = join(dshHome, 'control-plane', 'control-plane.sqlite')
+          const waitDeadline = Date.now() + 15_000
+          let dbReady = false
+          while (Date.now() < waitDeadline) {
+            try {
+              await access(dbPath)
+              dbReady = true
+              break
+            } catch {
+              await new Promise(resolveDelay => setTimeout(resolveDelay, 100))
+            }
+          }
+          assert.doesNotMatch(output, /read-only Safe Mode|READ_ONLY_SAFE/u, `Control Plane entered Safe Mode during Web boot:\n${output}`)
+          if (!dbReady) {
+            const entries = await readdir(dshHome).catch(() => [])
+            throw new Error(`Control Plane database was not created at ${dbPath} within 15s. dshHome entries=${JSON.stringify(entries)}\nWeb output:\n${output.slice(-16_000)}`)
+          }
           clearTimeout(timer)
           resolveReady()
         } catch (error) {
@@ -167,6 +215,7 @@ async function bootAndProbeWeb() {
       else child.once('exit', resolveExit)
     })
   }
+  return output
 }
 
 try {
@@ -210,10 +259,31 @@ try {
   assert.match(dump.stdout, /# == dsh-engineering-control-plane/u)
   assert.match(dump.stdout, /name: dsh-engineering-control-plane\/tools/u)
   assert.match(dump.stdout, /providerId: dsh\/security-assurance/u)
-  assert.match(dump.stdout, /providerVersion: 0\.1\.0-rc\.17/u)
+  assert.match(dump.stdout, /providerVersion: 0\.1\.0-rc\.18/u)
 
-  await bootAndProbeWeb()
-  process.stdout.write('Latest Harness profile smoke passed: packed Control Plane installed and Web responded.\n')
+  const webOutput = await bootAndProbeWeb()
+  let doctorStdout = ''
+  try {
+    const doctor = await execute(process.execPath, [
+      join(projectRoot, 'lib', 'bin.js'),
+      'doctor',
+      '--dsh-home',
+      dshHome,
+    ], {
+      cwd: repositoryRoot,
+      env: commandEnvironment,
+      windowsHide: true,
+      timeout: 60_000,
+      maxBuffer: 16 * 1024 * 1024,
+    })
+    doctorStdout = doctor.stdout
+  } catch (error) {
+    const stdout = error && typeof error === 'object' && 'stdout' in error ? String(error.stdout) : ''
+    throw new Error(`Control Plane doctor failed after Web boot.\nDoctor: ${stdout}\nWeb output:\n${webOutput.slice(-16_000)}`, { cause: error })
+  }
+  const doctorReport = JSON.parse(doctorStdout)
+  assert.equal(doctorReport.ok, true, `Control Plane doctor reported issues after Web boot: ${doctorStdout}\nWeb output:\n${webOutput.slice(-16_000)}`)
+  process.stdout.write('Latest Harness profile smoke passed: packed Control Plane installed, READY verified, and Web responded.\n')
 } finally {
   await rm(temporaryRoot, { recursive: true, force: true })
 }

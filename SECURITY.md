@@ -2,15 +2,14 @@
 
 ## Supported versions
 
-The `0.1.x` line receives security fixes. Older development snapshots are not
-supported after a replacement release is available.
+The `0.2.x` line receives security fixes. Older `0.1.x` releases and superseded
+development snapshots are not supported once a replacement release is available.
 
 ## Reporting a vulnerability
 
-Do not disclose suspected vulnerabilities in a public issue. Before the public
-GitHub repository is created, report them privately to the distribution
-maintainer. After publication, use the repository's private security-advisory
-reporting channel.
+Do not disclose suspected vulnerabilities in a public issue. Report suspected
+vulnerabilities privately through the GitHub repository's private
+security-advisory reporting channel.
 
 Include the affected version, platform, Harness version, reproduction steps,
 and the least sensitive evidence needed to validate the issue. Remove tokens,

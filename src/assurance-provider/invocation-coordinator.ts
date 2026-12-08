@@ -42,8 +42,12 @@ export interface AssuranceProviderInvocationCoordinatorOptions {
   readonly evidenceStore: Pick<FilesystemEvidenceStore, 'publish'>
   readonly maxSubmissionBytes: number
   readonly cancellationTimeoutMs?: number
+  readonly invocationTimeoutMs?: number
   readonly onError: (message: string) => void
 }
+
+const MAX_REVISION_CONFLICT_RETRIES = 32
+const DEFAULT_INVOCATION_TIMEOUT_MS = 300_000
 
 function receipt(snapshot: MissionSnapshot): MissionReceipt {
   return {
@@ -62,7 +66,9 @@ export class AssuranceProviderInvocationCoordinator {
   private readonly recoveryAdmissions = new Map<string, Promise<void>>()
   private readonly recoveryAttempted = new Set<string>()
   private readonly executions = new Map<string, Promise<void>>()
+  private readonly cancellations = new Set<Promise<unknown>>()
   private readonly cancellationReserved = new Set<string>()
+  private readonly disposeController = new AbortController()
   private disposed = false
 
   constructor(private readonly options: AssuranceProviderInvocationCoordinatorOptions) {}
@@ -132,11 +138,21 @@ export class AssuranceProviderInvocationCoordinator {
   }
 
   /** Reserve terminal settlement for explicit cancellation before process-local work is aborted. */
-  reserveCancellation(initial: MissionSnapshot): void {
+  reserveCancellation(initial: MissionSnapshot): readonly string[] {
+    const reserved: string[] = []
     for (const invocation of initial.assuranceProviderInvocations ?? []) {
-      if (invocation.attempt === initial.attempt && invocation.state === 'begun') {
+      if (invocation.attempt === initial.attempt && (invocation.state === 'prepared' || invocation.state === 'begun')) {
         this.cancellationReserved.add(invocation.invocationId)
+        reserved.push(invocation.invocationId)
       }
+    }
+    return reserved
+  }
+
+  /** Release cancellation reservations after cancellation finishes or fails cleanly. */
+  releaseCancellation(invocationIds: readonly string[]): void {
+    for (const invocationId of invocationIds) {
+      this.cancellationReserved.delete(invocationId)
     }
   }
 
@@ -145,50 +161,74 @@ export class AssuranceProviderInvocationCoordinator {
     initial: MissionSnapshot,
     authority: MissionAuthority,
     signal: AbortSignal,
-  ): Promise<MissionSnapshot> {
+  ): Promise<{ readonly snapshot: MissionSnapshot; readonly terminatedCount: number }> {
     if (this.disposed) throw new Error('Assurance Provider invocation coordinator is disposing')
-    this.reserveCancellation(initial)
+    const task = this.cancelInternal(initial, authority, signal)
+    this.cancellations.add(task)
+    try {
+      return await task
+    } finally {
+      this.cancellations.delete(task)
+    }
+  }
+
+  private async cancelInternal(
+    initial: MissionSnapshot,
+    authority: MissionAuthority,
+    signal: AbortSignal,
+  ): Promise<{ readonly snapshot: MissionSnapshot; readonly terminatedCount: number }> {
+    const reserved = this.reserveCancellation(initial)
     const cancellationSignal = AbortSignal.any([
       signal,
+      this.disposeController.signal,
       AbortSignal.timeout(this.options.cancellationTimeoutMs ?? 30_000),
     ])
     const invocationIds = (initial.assuranceProviderInvocations ?? [])
       .filter(record => record.attempt === initial.attempt && record.state === 'begun')
       .map(record => record.invocationId)
-    for (const invocationId of invocationIds) {
-      if (cancellationSignal.aborted) throw this.cancellationAbort(cancellationSignal.reason)
-      const current = await this.options.kernel.snapshot(initial.missionId, authority)
-      const invocation = current.assuranceProviderInvocations?.find(record => (
-        record.invocationId === invocationId
-      ))
-      if (invocation === undefined || invocation.state !== 'begun') {
+    let terminatedCount = 0
+    try {
+      for (const invocationId of invocationIds) {
+        if (cancellationSignal.aborted) throw this.cancellationAbort(cancellationSignal.reason)
+        const current = await this.options.kernel.snapshot(initial.missionId, authority)
+        const invocation = current.assuranceProviderInvocations?.find(record => (
+          record.invocationId === invocationId
+        ))
+        if (invocation === undefined || invocation.state !== 'begun') {
+          this.cancellationReserved.delete(invocationId)
+          continue
+        }
+        const descriptor = parseAssuranceProviderDescriptorV1(invocation.descriptor)
+        let provider: AssuranceProviderV1
+        try {
+          provider = this.options.registry.resolveExact(descriptor)
+        } catch (error) {
+          const code = error instanceof AssuranceProviderResolutionError ? error.code : 'factory_failed'
+          throw new Error(`Assurance Provider invocation '${invocationId}' cannot be canceled (${code})`)
+        }
+        if (typeof provider.cancel !== 'function') {
+          throw new Error(`Assurance Provider invocation '${invocationId}' has no cancellation operation`)
+        }
+        if (!this.options.registry.isRegisteredExact(descriptor)) {
+          throw new Error(`Assurance Provider invocation '${invocationId}' lost registration before cancellation`)
+        }
+        const issued = issueAssuranceProviderInvocationV1(current, invocationId)
+        const outcome = await this.awaitProviderCancellation(
+          provider.cancel.call(provider, issued.context, issued.request, { signal: cancellationSignal }),
+          cancellationSignal,
+        )
+        const validated = this.validateCancellationOutcome(outcome)
+        const terminated = await this.terminateWithRetry(current.missionId, invocationId, validated, authority)
+        if (terminated) terminatedCount += 1
         this.cancellationReserved.delete(invocationId)
-        continue
       }
-      const descriptor = parseAssuranceProviderDescriptorV1(invocation.descriptor)
-      let provider: AssuranceProviderV1
-      try {
-        provider = this.options.registry.resolveExact(descriptor)
-      } catch (error) {
-        const code = error instanceof AssuranceProviderResolutionError ? error.code : 'factory_failed'
-        throw new Error(`Assurance Provider invocation '${invocationId}' cannot be canceled (${code})`)
+      return {
+        snapshot: await this.options.kernel.snapshot(initial.missionId, authority),
+        terminatedCount,
       }
-      if (typeof provider.cancel !== 'function') {
-        throw new Error(`Assurance Provider invocation '${invocationId}' has no cancellation operation`)
-      }
-      if (!this.options.registry.isRegisteredExact(descriptor)) {
-        throw new Error(`Assurance Provider invocation '${invocationId}' lost registration before cancellation`)
-      }
-      const issued = issueAssuranceProviderInvocationV1(current, invocationId)
-      const outcome = await this.awaitProviderCancellation(
-        provider.cancel.call(provider, issued.context, issued.request, { signal: cancellationSignal }),
-        cancellationSignal,
-      )
-      const validated = this.validateCancellationOutcome(outcome)
-      await this.terminateWithRetry(current.missionId, invocationId, validated, authority)
-      this.cancellationReserved.delete(invocationId)
+    } finally {
+      this.releaseCancellation(reserved)
     }
-    return this.options.kernel.snapshot(initial.missionId, authority)
   }
 
   private async admit(
@@ -256,8 +296,8 @@ export class AssuranceProviderInvocationCoordinator {
     invocationId: string,
     outcome: AssuranceProviderCancellationOutcomeV1,
     authority: MissionAuthority,
-  ): Promise<void> {
-    while (true) {
+  ): Promise<boolean> {
+    for (let attempt = 0; attempt < MAX_REVISION_CONFLICT_RETRIES; attempt += 1) {
       if (this.disposed) {
         throw new Error('Assurance Provider invocation coordinator disposed before cancellation was recorded')
       }
@@ -265,7 +305,7 @@ export class AssuranceProviderInvocationCoordinator {
       const invocation = current.assuranceProviderInvocations?.find(record => (
         record.invocationId === invocationId
       ))
-      if (invocation?.state !== 'begun') return
+      if (invocation?.state !== 'begun') return false
       try {
         await this.options.kernel.dispatch({
           kind: 'terminate_assurance_provider_invocation',
@@ -274,12 +314,13 @@ export class AssuranceProviderInvocationCoordinator {
           invocationId,
           outcome,
         }, authority)
-        return
+        return true
       } catch (error) {
         if (error instanceof MissionError && error.code === 'revision_conflict') continue
         throw error
       }
     }
+    throw new Error(`Assurance Provider invocation '${invocationId}' exceeded revision retry limit during termination`)
   }
 
   private validateCancellationOutcome(candidate: unknown): AssuranceProviderCancellationOutcomeV1 {
@@ -429,12 +470,31 @@ export class AssuranceProviderInvocationCoordinator {
     )
   }
 
-  /** Abort process-local work without treating a tool-call signal as Mission ownership. */
-  dispose(): void {
-    if (this.disposed) return
-    this.disposed = true
-    for (const controller of this.active.values()) {
-      controller.abort(new Error('Engineering Control Plane disposed'))
+  /** Abort process-local work and await full quiescence before releasing durable storage. */
+  async dispose(): Promise<void> {
+    if (!this.disposed) {
+      this.disposed = true
+      const reason = new Error('Engineering Control Plane disposed')
+      this.disposeController.abort(reason)
+      for (const controller of this.active.values()) {
+        controller.abort(reason)
+      }
+    }
+    const pending = Promise.allSettled([
+      ...this.admissions.values(),
+      ...this.recoveryAdmissions.values(),
+      ...this.executions.values(),
+      ...this.cancellations.values(),
+    ])
+    const graceMs = Math.min(this.options.cancellationTimeoutMs ?? 30_000, 5_000)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        pending,
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, graceMs) }),
+      ])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
     }
     this.active.clear()
     this.cancellationReserved.clear()
@@ -452,6 +512,10 @@ export class AssuranceProviderInvocationCoordinator {
     if (this.disposed) return
     const controller = new AbortController()
     this.active.set(invocationId, controller)
+    const timeoutMs = this.options.invocationTimeoutMs ?? DEFAULT_INVOCATION_TIMEOUT_MS
+    const invocationTimer = setTimeout(() => {
+      controller.abort(new Error(`Assurance Provider ${operation} timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
     const outcome: Promise<AssuranceProviderOutcomeV1> = Promise.resolve().then(() => {
       const execute = operation === 'assess' ? provider.assess : provider.recover
       if (execute === undefined) throw new Error('Provider recovery operation is unavailable')
@@ -468,6 +532,7 @@ export class AssuranceProviderInvocationCoordinator {
         controller,
       ),
       async () => {
+        if (!this.owns(invocationId, controller)) return
         this.report(`Assurance Provider invocation '${invocationId}' failed after it began`)
         await this.settleWithRetry(
           invocationId,
@@ -487,6 +552,7 @@ export class AssuranceProviderInvocationCoordinator {
     ).catch(() => {
       this.report(`Assurance Provider invocation '${invocationId}' outcome could not be imported`)
     }).finally(() => {
+      clearTimeout(invocationTimer)
       if (this.active.get(invocationId) === controller) this.active.delete(invocationId)
       if (this.executions.get(invocationId) === execution) this.executions.delete(invocationId)
     })
@@ -498,7 +564,7 @@ export class AssuranceProviderInvocationCoordinator {
     invocationId: string,
     authority: MissionAuthority,
   ): Promise<MissionSnapshot | undefined> {
-    while (!this.disposed) {
+    for (let attempt = 0; attempt < MAX_REVISION_CONFLICT_RETRIES && !this.disposed; attempt += 1) {
       const current = await this.options.kernel.snapshot(missionId, authority)
       if (this.disposed) return undefined
       const invocation = current.assuranceProviderInvocations?.find(record => (
@@ -529,7 +595,7 @@ export class AssuranceProviderInvocationCoordinator {
     failureCode: AssuranceProviderUnavailableCode,
     authority: MissionAuthority,
   ): Promise<void> {
-    while (!this.disposed) {
+    for (let attempt = 0; attempt < MAX_REVISION_CONFLICT_RETRIES && !this.disposed; attempt += 1) {
       const current = await this.options.kernel.snapshot(missionId, authority)
       if (this.disposed) return
       const invocation = current.assuranceProviderInvocations?.find(record => (
@@ -728,7 +794,7 @@ export class AssuranceProviderInvocationCoordinator {
     authority: MissionAuthority,
     controller: AbortController,
   ): Promise<void> {
-    while (this.owns(invocationId, controller)) {
+    for (let attempt = 0; attempt < MAX_REVISION_CONFLICT_RETRIES && this.owns(invocationId, controller); attempt += 1) {
       const current = await this.options.kernel.snapshot(context.missionId, authority)
       if (!this.owns(invocationId, controller)) return
       const invocation = current.assuranceProviderInvocations?.find(record => (

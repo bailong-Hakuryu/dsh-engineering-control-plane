@@ -16,7 +16,7 @@ const NEXT_PHASE: Readonly<Record<MissionPhase, MissionPhase | undefined>> = {
  * @returns true only for the next legal phase.
  */
 export function mayAdvance(from: MissionStatus, to: MissionPhase): boolean {
-  return from in NEXT_PHASE && NEXT_PHASE[from as MissionPhase] === to
+  return Object.hasOwn(NEXT_PHASE, from) && NEXT_PHASE[from as MissionPhase] === to
 }
 
 /**
@@ -25,5 +25,5 @@ export function mayAdvance(from: MissionStatus, to: MissionPhase): boolean {
  * @returns true for an ordered active phase.
  */
 export function isMissionPhase(status: MissionStatus): status is MissionPhase {
-  return status in NEXT_PHASE
+  return Object.hasOwn(NEXT_PHASE, status)
 }

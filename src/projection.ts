@@ -59,10 +59,31 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
+const VALID_STATUSES = new Set<ProjectedMissionStatus>([
+  'CREATED',
+  'ANALYZING',
+  'PLANNING',
+  'IMPLEMENTING',
+  'VERIFYING',
+  'REVIEWING',
+  'APPROVED',
+  'REWORK_REQUIRED',
+  'BLOCKED',
+  'CANCELLED',
+])
+const VALID_ROLES = new Set(['planner', 'developer', 'tester', 'reviewer'] as const)
+const VALID_ROLE_STATES = new Set(['starting', 'running', 'completed', 'failed', 'aborted'] as const)
+const VALID_GATES = new Set(['approved', 'rework_required', 'blocked'] as const)
+
 function validateSnapshot(snapshot: MissionProjectionSnapshot): void {
-  if (snapshot.missionId.trim().length === 0) throw new TypeError('Mission projection id must not be empty')
+  if (typeof snapshot.missionId !== 'string' || snapshot.missionId.trim().length === 0) {
+    throw new TypeError('Mission projection id must not be empty')
+  }
   if (!Number.isSafeInteger(snapshot.revision) || snapshot.revision < 1) {
     throw new TypeError('Mission projection revision must be a positive safe integer')
+  }
+  if (!VALID_STATUSES.has(snapshot.status)) {
+    throw new TypeError(`Mission projection status '${String(snapshot.status)}' is invalid`)
   }
   if (!Number.isSafeInteger(snapshot.attempt) || snapshot.attempt < 1) {
     throw new TypeError('Mission projection attempt must be a positive safe integer')
@@ -70,18 +91,58 @@ function validateSnapshot(snapshot: MissionProjectionSnapshot): void {
   if (!Number.isSafeInteger(snapshot.evidenceCount) || snapshot.evidenceCount < 0) {
     throw new TypeError('Mission projection evidenceCount must be a non-negative safe integer')
   }
-  if (!Number.isSafeInteger(snapshot.writeLease.fencingToken) || snapshot.writeLease.fencingToken < 0) {
-    throw new TypeError('Mission projection fencing token must be a non-negative safe integer')
+  if (
+    typeof snapshot.writeLease !== 'object'
+    || snapshot.writeLease === null
+    || !Number.isSafeInteger(snapshot.writeLease.fencingToken)
+    || snapshot.writeLease.fencingToken < 0
+    || typeof snapshot.writeLease.active !== 'boolean'
+  ) {
+    throw new TypeError('Mission projection writeLease is invalid')
+  }
+  if (snapshot.blockedCode !== undefined && typeof snapshot.blockedCode !== 'string') {
+    throw new TypeError('Mission projection blockedCode must be a string when present')
+  }
+  if (snapshot.gate !== undefined && !VALID_GATES.has(snapshot.gate)) {
+    throw new TypeError(`Mission projection gate '${String(snapshot.gate)}' is invalid`)
+  }
+  if (!Array.isArray(snapshot.roleRuns)) {
+    throw new TypeError('Mission projection roleRuns must be an array')
   }
 }
 
 function freezeSnapshot(snapshot: MissionProjectionSnapshot): MissionProjectionSnapshot {
   validateSnapshot(snapshot)
-  const roleRuns = snapshot.roleRuns.map(run => Object.freeze({ ...run }))
+  const roleRuns = snapshot.roleRuns.map((run) => {
+    if (
+      typeof run !== 'object'
+      || run === null
+      || typeof run.runId !== 'string'
+      || run.runId.trim().length === 0
+      || !VALID_ROLES.has(run.role)
+      || !VALID_ROLE_STATES.has(run.state)
+    ) {
+      throw new TypeError('Mission projection roleRun entry is invalid')
+    }
+    return Object.freeze({
+      runId: run.runId,
+      role: run.role,
+      state: run.state,
+    })
+  })
   return Object.freeze({
-    ...snapshot,
-    writeLease: Object.freeze({ ...snapshot.writeLease }),
+    missionId: snapshot.missionId,
+    revision: snapshot.revision,
+    status: snapshot.status,
+    attempt: snapshot.attempt,
+    writeLease: Object.freeze({
+      fencingToken: snapshot.writeLease.fencingToken,
+      active: snapshot.writeLease.active,
+    }),
+    ...snapshot.blockedCode === undefined ? {} : { blockedCode: snapshot.blockedCode },
     roleRuns: Object.freeze(roleRuns),
+    evidenceCount: snapshot.evidenceCount,
+    ...snapshot.gate === undefined ? {} : { gate: snapshot.gate },
   })
 }
 
@@ -102,7 +163,7 @@ export class MissionProjectionStore extends Service {
   installSnapshot(snapshot: MissionProjectionSnapshot): MissionProjectionSnapshot {
     const frozen = freezeSnapshot(snapshot)
     const current = this.snapshots.get(frozen.missionId)
-    if (current !== undefined && frozen.revision < current.revision) return current
+    if (current !== undefined && frozen.revision <= current.revision) return current
     this.snapshots.set(frozen.missionId, frozen)
     this.publish(frozen)
     return frozen
@@ -138,12 +199,21 @@ export class MissionProjectionStore extends Service {
   }
 
   subscribe(listener: MissionProjectionListener): () => void {
-    this.listeners.add(listener)
-    return () => { this.listeners.delete(listener) }
+    const dispose = this.ctx.effect(() => {
+      this.listeners.add(listener)
+      return () => { this.listeners.delete(listener) }
+    })
+    return () => { dispose() }
   }
 
   private publish(snapshot: MissionProjectionSnapshot): void {
-    for (const listener of this.listeners) listener(snapshot)
+    for (const listener of Array.from(this.listeners)) {
+      try {
+        listener(snapshot)
+      } catch (error) {
+        this.ctx.logger?.warn('engineering control plane projection listener failed', error)
+      }
+    }
   }
 }
 

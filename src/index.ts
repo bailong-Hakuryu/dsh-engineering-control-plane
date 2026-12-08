@@ -127,9 +127,6 @@ export interface MissionDecideRequest {
 }
 
 const ROLE_NAMES = ['planner', 'developer', 'tester', 'reviewer'] as const satisfies readonly RoleName[]
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
 
 /**
  * Summarize a failure for local Operational Telemetry. Only Store messages,
@@ -147,6 +144,16 @@ function failureSummary(error: unknown): string {
 function safeModeReason(error: unknown): string {
   const cause = error instanceof Error && error.cause !== undefined ? `; cause: ${failureSummary(error.cause)}` : ''
   return `${failureSummary(error)}${cause}`
+}
+
+function assertTopLevelAgent(agent: Agent, operation: string): void {
+  const header = (agent.session as { readonly header?: { readonly origin?: string; readonly delegationDepth?: number } } | undefined)?.header
+  if (header?.origin === 'subagent' || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)) {
+    throw new MissionError(
+      'authority_denied',
+      `Mission ${operation} can only be invoked from a top-level user session`,
+    )
+  }
 }
 
 function callingCwd(agent: Agent): string {
@@ -219,6 +226,7 @@ export class EngineeringControlPlane extends Service {
   private readonly ready: Promise<ControlPlaneRuntimeState>
   private readonly assuranceProviders = new AssuranceProviderRegistry()
   private readonly leaseHolderId = `host-${randomUUID()}`
+  private readonly initAbort = new AbortController()
   private lifecycleState: ControlPlaneLifecycleState = 'STARTING'
   private disposed = false
 
@@ -241,15 +249,18 @@ export class EngineeringControlPlane extends Service {
       },
     )
     ctx.effect(async () => {
-      const state = await this.ready
+      await this.ready
       return async () => {
         this.lifecycleState = 'QUIESCING'
         this.disposed = true
+        this.initAbort.abort(new Error('Engineering Control Plane disposed'))
         this.assuranceProviders.clear()
+        const state = await this.ready
         try {
           if (state.kind === 'READY') {
-            state.runtime.assuranceInvocations.dispose()
-            await state.runtime.runner.dispose()
+            const assuranceQuiesce = state.runtime.assuranceInvocations.dispose()
+            const runnerQuiesce = state.runtime.runner.dispose()
+            await Promise.allSettled([assuranceQuiesce, runnerQuiesce])
             await state.runtime.store.close()
           }
         } finally {
@@ -264,6 +275,11 @@ export class EngineeringControlPlane extends Service {
     await this.runtime()
   }
 
+  /** Report whether the Control Plane booted cleanly or entered ADR 0042 read-only Safe Mode. */
+  async runtimeStateKind(): Promise<'READY' | 'READ_ONLY_SAFE'> {
+    return (await this.ready).kind
+  }
+
   /** Register one startup-composed Provider; the contributing Fiber owns the returned disposer. */
   registerAssuranceProvider(
     descriptor: AssuranceProviderDescriptorV1,
@@ -271,11 +287,18 @@ export class EngineeringControlPlane extends Service {
   ): AssuranceProviderDisposer {
     if (this.lifecycleState === 'READ_ONLY_SAFE') throw new ControlPlaneUnavailableError()
     if (this.disposed) throw new Error('Engineering Control Plane is disposing')
-    return this.assuranceProviders.register(descriptor, factory)
+    const dispose = this.assuranceProviders.register(descriptor, factory)
+    try {
+      this.ctx.effect(() => dispose, 'engineering control plane assurance provider')
+    } catch {
+      // Direct programmatic registration outside a child fiber still keeps the explicit disposer.
+    }
+    return dispose
   }
 
   /** Atomically accept one clean-repository Mission, then detach its Runner from the tool signal. */
   async start(agent: Agent, request: MissionStartRequest, signal: AbortSignal): Promise<MissionReceipt> {
+    assertTopLevelAgent(agent, 'start')
     this.assuranceProviders.closeRegistration()
     const runtime = await this.runtime()
     if (request.idempotencyKey.trim().length === 0) throw new TypeError('idempotencyKey must not be empty')
@@ -301,8 +324,9 @@ export class EngineeringControlPlane extends Service {
         ...request.constraints === undefined ? {} : { constraints: [...request.constraints] },
       },
     }, missionAuthority)
+    if (this.disposed) return receipt
     const snapshot = await runtime.kernel.snapshot(receipt.missionId, missionAuthority)
-    if (snapshot.writeLease.holderId === this.leaseHolderId) {
+    if (!this.disposed && snapshot.writeLease.holderId === this.leaseHolderId) {
       const executionAuthority = this.executionAuthority(missionAuthority, snapshot)
       runtime.runner.launch(snapshot.missionId, executionAuthority, this.host(runtime, agent, snapshot))
     }
@@ -311,7 +335,6 @@ export class EngineeringControlPlane extends Service {
 
   /** Read bounded-tool source data through repository-scoped Kernel authority. */
   async status(agent: Agent, missionId: MissionId | string, signal: AbortSignal): Promise<MissionSnapshot> {
-    this.assuranceProviders.closeRegistration()
     const runtime = await this.runtime()
     const missionAuthority = await this.controlAuthority(runtime, agent, ['read'], signal)
     return runtime.kernel.snapshot(missionId, missionAuthority)
@@ -319,6 +342,7 @@ export class EngineeringControlPlane extends Service {
 
   /** Resume the recorded blocked phase in the same Attempt and launch a replacement Role Run if needed. */
   async resume(agent: Agent, request: MissionResumeRequest, signal: AbortSignal): Promise<MissionReceipt> {
+    assertTopLevelAgent(agent, 'resume')
     this.assuranceProviders.closeRegistration()
     const runtime = await this.runtime()
     const missionAuthority = await this.controlAuthority(runtime, agent, ['read', 'resume', 'orchestrate'], signal)
@@ -331,9 +355,12 @@ export class EngineeringControlPlane extends Service {
       expectedRevision: request.expectedRevision,
       ...request.supplementalContext === undefined ? {} : { supplementalContext: request.supplementalContext },
     }, acquiringAuthority)
+    if (this.disposed) return receipt
     const snapshot = await runtime.kernel.snapshot(receipt.missionId, acquiringAuthority)
-    const executionAuthority = this.executionAuthority(acquiringAuthority, snapshot)
-    runtime.runner.launch(snapshot.missionId, executionAuthority, this.host(runtime, agent, snapshot))
+    if (!this.disposed) {
+      const executionAuthority = this.executionAuthority(acquiringAuthority, snapshot)
+      runtime.runner.launch(snapshot.missionId, executionAuthority, this.host(runtime, agent, snapshot))
+    }
     return receipt
   }
 
@@ -344,6 +371,7 @@ export class EngineeringControlPlane extends Service {
    * relaunches the Runner unless the workspace changed during the wait (ADR 0018).
    */
   async decide(agent: Agent, request: MissionDecideRequest, signal: AbortSignal): Promise<MissionReceipt> {
+    assertTopLevelAgent(agent, 'decide')
     this.assuranceProviders.closeRegistration()
     const runtime = await this.runtime()
     const missionAuthority = await this.controlAuthority(runtime, agent, ['read', 'decide'], signal)
@@ -370,75 +398,105 @@ export class EngineeringControlPlane extends Service {
       authority: decisionAuthority,
       observedWorkspaceFingerprint: observed.workspaceFingerprint,
     }, acquiringAuthority)
-    if (isMissionPhase(receipt.status)) {
+    if (!this.disposed && isMissionPhase(receipt.status)) {
       const snapshot = await runtime.kernel.snapshot(receipt.missionId, acquiringAuthority)
-      const executionAuthority = this.executionAuthority(
-        { ...acquiringAuthority, actions: ['read', 'orchestrate'] },
-        snapshot,
-      )
-      runtime.runner.launch(snapshot.missionId, executionAuthority, this.host(runtime, agent, snapshot))
+      if (!this.disposed) {
+        const executionAuthority = this.executionAuthority(
+          { ...acquiringAuthority, actions: ['read', 'orchestrate'] },
+          snapshot,
+        )
+        runtime.runner.launch(snapshot.missionId, executionAuthority, this.host(runtime, agent, snapshot))
+      }
     }
     return receipt
   }
 
   /** Quiesce process-local execution, then atomically cancel and seal any live Role Run. */
   async cancel(agent: Agent, request: MissionCancelRequest, signal: AbortSignal): Promise<MissionReceipt> {
+    assertTopLevelAgent(agent, 'cancel')
     this.assuranceProviders.closeRegistration()
     const runtime = await this.runtime()
     const missionAuthority = await this.controlAuthority(runtime, agent, ['read', 'cancel', 'orchestrate'], signal)
     const before = await runtime.kernel.snapshot(request.missionId, missionAuthority)
-    assertExpectedRevision(before, request.expectedRevision)
-    runtime.assuranceInvocations.reserveCancellation(before)
-    await runtime.runner.quiesceForCancellation(before.missionId)
-    let cancellationSnapshot: MissionSnapshot
-    try {
-      cancellationSnapshot = await runtime.assuranceInvocations.cancel(before, missionAuthority, signal)
-    } catch (error) {
-      await this.blockAfterCancellationFailure(runtime, missionAuthority, before.missionId, error)
-      throw error
-    }
-    const host = this.host(runtime, agent, cancellationSnapshot)
-    let finalRepositoryEvidence: EvidenceRecord
-    try {
-      const capture = await host.captureImplementation(cancellationSnapshot, signal)
-      if (!Number.isSafeInteger(capture.implementationSecretCount) || capture.implementationSecretCount < 0) {
-        throw new Error('Cancellation repository capture secret count is invalid')
-      }
-      finalRepositoryEvidence = await host.evidenceStore.publish({
-        missionId: cancellationSnapshot.missionId,
-        attempt: cancellationSnapshot.attempt,
-        kind: 'cancellation-repository-state',
-        schemaVersion: 1,
-        payload: {
-          schemaVersion: 1,
-          capturedAfterQuiescence: true,
-          capture: capture.payload,
-          integrityFacts: {
-            implementationSecretCount: capture.implementationSecretCount,
-            workspacePolicyViolations: [...capture.workspacePolicyViolations],
-          },
+    if (before.status === 'APPROVED' || before.status === 'CANCELLED') {
+      throw new MissionError(
+        'illegal_transition',
+        `Mission '${before.missionId}' cannot be cancelled from ${before.status}`,
+        {
+          missionId: before.missionId,
+          status: before.status,
+          currentRevision: before.revision,
         },
-      })
-    } catch (error) {
-      await this.blockAfterCancellationFailure(runtime, missionAuthority, before.missionId, error)
-      throw error
+      )
     }
+    assertExpectedRevision(before, request.expectedRevision)
+    const preReserved = runtime.assuranceInvocations.reserveCancellation(before)
     try {
-      return await runtime.kernel.dispatch({
-        kind: 'cancel',
-        missionId: cancellationSnapshot.missionId,
-        expectedRevision: cancellationSnapshot.revision,
-        finalRepositoryEvidence,
-        ...request.reason === undefined ? {} : { reason: request.reason },
-      }, missionAuthority)
-    } catch (error) {
-      await this.blockAfterCancellationFailure(runtime, missionAuthority, before.missionId, error)
-      throw error
+      await runtime.runner.quiesceForCancellation(before.missionId)
+      const quiesced = await runtime.kernel.snapshot(before.missionId, missionAuthority)
+      let cancellationSnapshot: MissionSnapshot
+      let terminatedCount = 0
+      try {
+        const canceled = await runtime.assuranceInvocations.cancel(quiesced, missionAuthority, signal)
+        cancellationSnapshot = canceled.snapshot
+        terminatedCount = canceled.terminatedCount
+      } catch (error) {
+        await this.blockAfterCancellationFailure(runtime, missionAuthority, before.missionId, error)
+        throw error
+      }
+      const expectedCancelRevision = request.expectedRevision + terminatedCount
+      assertExpectedRevision(cancellationSnapshot, expectedCancelRevision)
+      const host = this.host(runtime, agent, cancellationSnapshot)
+      let finalRepositoryEvidence: EvidenceRecord
+      try {
+        const capture = await host.captureImplementation(cancellationSnapshot, signal)
+        if (!Number.isSafeInteger(capture.implementationSecretCount) || capture.implementationSecretCount < 0) {
+          throw new Error('Cancellation repository capture secret count is invalid')
+        }
+        finalRepositoryEvidence = await host.evidenceStore.publish({
+          missionId: cancellationSnapshot.missionId,
+          attempt: cancellationSnapshot.attempt,
+          kind: 'cancellation-repository-state',
+          schemaVersion: 1,
+          payload: {
+            schemaVersion: 1,
+            capturedAfterQuiescence: true,
+            capture: capture.payload,
+            integrityFacts: {
+              implementationSecretCount: capture.implementationSecretCount,
+              workspacePolicyViolations: [...capture.workspacePolicyViolations],
+            },
+          },
+        })
+      } catch (error) {
+        await this.blockAfterCancellationFailure(runtime, missionAuthority, before.missionId, error)
+        throw error
+      }
+      try {
+        return await runtime.kernel.dispatch({
+          kind: 'cancel',
+          missionId: cancellationSnapshot.missionId,
+          expectedRevision: expectedCancelRevision,
+          finalRepositoryEvidence,
+          ...request.reason === undefined ? {} : { reason: request.reason },
+        }, missionAuthority)
+      } catch (error) {
+        if (
+          !(error instanceof MissionError)
+          || (error.code !== 'revision_conflict' && error.code !== 'illegal_transition')
+        ) {
+          await this.blockAfterCancellationFailure(runtime, missionAuthority, before.missionId, error)
+        }
+        throw error
+      }
+    } finally {
+      runtime.assuranceInvocations.releaseCancellation(preReserved)
     }
   }
 
   /** Start a new incremental Attempt from a deterministic engineering Gate failure. */
   async rework(agent: Agent, request: MissionReworkRequest, signal: AbortSignal): Promise<MissionReceipt> {
+    assertTopLevelAgent(agent, 'rework')
     this.assuranceProviders.closeRegistration()
     const runtime = await this.runtime()
     const missionAuthority = await this.controlAuthority(runtime, agent, ['read', 'rework', 'orchestrate'], signal)
@@ -451,13 +509,19 @@ export class EngineeringControlPlane extends Service {
       expectedRevision: request.expectedRevision,
       ...request.instructions === undefined ? {} : { instructions: request.instructions },
     }, acquiringAuthority)
+    if (this.disposed) return receipt
     const snapshot = await runtime.kernel.snapshot(receipt.missionId, acquiringAuthority)
-    const executionAuthority = this.executionAuthority(acquiringAuthority, snapshot)
-    runtime.runner.launch(snapshot.missionId, executionAuthority, this.host(runtime, agent, snapshot))
+    if (!this.disposed) {
+      const executionAuthority = this.executionAuthority(acquiringAuthority, snapshot)
+      runtime.runner.launch(snapshot.missionId, executionAuthority, this.host(runtime, agent, snapshot))
+    }
     return receipt
   }
 
   private async initialize(config: PluginConfig): Promise<ControlPlaneRuntime> {
+    if (config.dshHome !== undefined && config.dshHome.trim().length === 0) {
+      throw new TypeError('dshHome must be a non-empty path when specified')
+    }
     const deployment = resolveDeploymentConfig(config)
     const commands = new HarnessCommandExecutor({
       subprocess: this.ctx.subprocess,
@@ -480,7 +544,7 @@ export class EngineeringControlPlane extends Service {
       }
       const canonicalRoot = await git.canonicalRoot(
         mapping.root,
-        AbortSignal.timeout(deployment.gitCommandTimeoutMs),
+        AbortSignal.any([this.initAbort.signal, AbortSignal.timeout(deployment.gitCommandTimeoutMs)]),
       )
       if (policyBindingsByRepository.has(canonicalRoot)) {
         throw new TypeError(`Canonical repository '${canonicalRoot}' is mapped more than once`)
@@ -529,6 +593,7 @@ export class EngineeringControlPlane extends Service {
       const runner = createMissionRunner({
         kernel,
         store,
+        shouldRecoverMission: snapshot => policyBindingsByRepository.has(snapshot.repository.canonicalRoot),
         authorityFor: snapshot => authority(
           'service:restart-recovery',
           snapshot.repository,
@@ -536,12 +601,15 @@ export class EngineeringControlPlane extends Service {
         ),
         observeWorkspaceForRecovery: snapshot => this.gitForPolicy(snapshot.effectivePolicy).observe(
           snapshot.repository.canonicalRoot,
-          AbortSignal.timeout(
-            snapshot.effectivePolicy.hostExecution?.gitCommandTimeoutMs ?? deployment.gitCommandTimeoutMs,
-          ),
+          AbortSignal.any([
+            this.initAbort.signal,
+            AbortSignal.timeout(
+              snapshot.effectivePolicy.hostExecution?.gitCommandTimeoutMs ?? deployment.gitCommandTimeoutMs,
+            ),
+          ]),
         ),
         onError: error => this.ctx.logger.warn(
-          `engineering control plane runner: ${errorMessage(error)}`,
+          `engineering control plane runner: ${failureSummary(error)}`,
         ),
       })
       const assuranceInvocations = new AssuranceProviderInvocationCoordinator({
@@ -549,7 +617,7 @@ export class EngineeringControlPlane extends Service {
         registry: this.assuranceProviders,
         evidenceStore,
         maxSubmissionBytes: deployment.artifactBudgets.maxRecordBytes,
-        cancellationTimeoutMs: deployment.terminationGraceMs,
+        cancellationTimeoutMs: deployment.assuranceCancellationTimeoutMs,
         onError: message => this.ctx.logger.warn(`engineering control plane assurance: ${message}`),
       })
       await runner.recoverAfterRestart()
@@ -582,7 +650,8 @@ export class EngineeringControlPlane extends Service {
     snapshot: MissionSnapshot,
     signal: AbortSignal,
   ): Promise<void> {
-    const observed = await this.gitForPolicy(snapshot.effectivePolicy).observe(
+    const git = this.gitForPolicy(snapshot.effectivePolicy)
+    const observed = await git.observe(
       snapshot.repository.canonicalRoot,
       signal,
     )
@@ -593,6 +662,10 @@ export class EngineeringControlPlane extends Service {
       const subject = snapshot.assuranceSubjects?.find(item => item.attempt === snapshot.attempt)?.subject
       if (subject === undefined || observed.workspaceFingerprint !== subject.workspaceFingerprint) {
         throw new Error('Mission cannot retry Assurance because its frozen Attempt Subject changed')
+      }
+      const captured = await git.captureImplementation(snapshot.repository, signal)
+      if (captured.subject.producedChangeFingerprint !== subject.producedChangeFingerprint) {
+        throw new Error('Mission cannot retry Assurance because its frozen Attempt Subject content changed')
       }
     }
     if (snapshot.blocked?.reason.code === 'host_restarted') {
@@ -616,21 +689,22 @@ export class EngineeringControlPlane extends Service {
     try {
       const current = await runtime.kernel.snapshot(missionId, missionAuthority)
       if (!isMissionPhase(current.status)) return
+      const summary = failureSummary(failure)
       await runtime.kernel.dispatch({
         kind: 'block',
         missionId: current.missionId,
         expectedRevision: current.revision,
         reason: {
           code: 'evidence_incomplete',
-          detail: `Cancellation could not prove quiescence and record final Evidence: ${errorMessage(failure)}`.slice(0, 4_096),
+          detail: `Cancellation could not prove quiescence and record final Evidence: ${summary}`.slice(0, 4_096),
         },
         sealLiveRoleRuns: {
           stopReason: 'cancellation-evidence-failed',
-          diagnostic: errorMessage(failure).slice(0, 4_096),
+          diagnostic: summary.slice(0, 4_096),
         },
       }, missionAuthority)
     } catch (cleanupError) {
-      this.ctx.logger.warn(`engineering control plane cancellation cleanup: ${errorMessage(cleanupError)}`)
+      this.ctx.logger.warn(`engineering control plane cancellation cleanup: ${failureSummary(cleanupError)}`)
     }
   }
 
@@ -674,6 +748,7 @@ export class EngineeringControlPlane extends Service {
       maxUntrackedBytes: policy.artifactBudgets.maxUntrackedBytes,
     })
     const roleExecutor = new HarnessRoleExecutor({
+      ctx: this.ctx,
       subagents: this.ctx.subagents,
       parent: agent,
       provider: policy.subagentProvider,
@@ -681,7 +756,7 @@ export class EngineeringControlPlane extends Service {
       policies: rolePoliciesFromEffective(policy),
       repository: missionGit,
     })
-    const verification = new VerificationAdapter(missionCommands)
+    const verification = new VerificationAdapter(missionCommands, missionGit)
     return {
       evidenceStore: runtime.evidenceStore,
       roleExecutor,

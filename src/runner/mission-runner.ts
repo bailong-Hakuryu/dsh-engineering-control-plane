@@ -119,6 +119,7 @@ export interface MissionRunnerOptions {
   readonly kernel: ControlPlaneKernel
   readonly store: MissionStore
   readonly authorityFor: (snapshot: MissionSnapshot) => MissionAuthority
+  readonly shouldRecoverMission?: (snapshot: MissionSnapshot) => boolean
   readonly observeWorkspaceForRecovery?: (
     snapshot: MissionSnapshot,
   ) => Promise<{ readonly workspaceFingerprint: string }>
@@ -256,7 +257,9 @@ function boundedDiagnostic(value: string | undefined): string | undefined {
   if (value === undefined) return undefined
   const bytes = Buffer.from(value, 'utf8')
   if (bytes.byteLength <= 4_096) return value
-  return bytes.subarray(0, 4_096).toString('utf8')
+  let end = 4_096
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end -= 1
+  return bytes.subarray(0, end).toString('utf8')
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -280,8 +283,8 @@ function reportKind(contract: RoleContract, role: RoleName, output: ContractOutp
   if (contract === 'planner-design' || output.outcome === 'needs_decision') return 'design-round'
   if (role === 'planner') return output.outcome === 'planned' ? 'plan' : 'planner-report'
   if (role === 'developer') return 'developer-report'
-  if (role === 'tester') return 'test-report'
-  return 'review-report'
+  if (role === 'tester') return output.outcome === 'assessed' ? 'test-report' : 'tester-report'
+  return output.outcome === 'reviewed' ? 'review-report' : 'reviewer-report'
 }
 
 function needsInput(output: ContractOutput): output is RoleOutput & { readonly outcome: 'needs_input'; readonly question: string } {
@@ -401,6 +404,7 @@ function currentAssuranceContext(snapshot: MissionSnapshot): {
 export class MissionRunner {
   private readonly running = new Map<string, RunningMission>()
   private readonly nextRoleRunId: () => string
+  private disposed = false
 
   constructor(private readonly options: MissionRunnerOptions) {
     this.nextRoleRunId = options.nextRoleRunId ?? randomUUID
@@ -408,6 +412,9 @@ export class MissionRunner {
 
   /** Launch or return the existing process-local owner for one Mission. */
   launch(missionId: MissionId | string, authority: MissionAuthority, host: MissionExecutionHost): MissionRunHandle {
+    if (this.disposed) {
+      return { settled: Promise.resolve(), abort: () => {} }
+    }
     const key = String(missionId)
     const existing = this.running.get(key)
     if (existing !== undefined) return existing.handle
@@ -446,18 +453,22 @@ export class MissionRunner {
 
   /** Quiesce every process-local Mission owner. Durable recovery occurs on the next startup. */
   async dispose(): Promise<void> {
+    this.disposed = true
     const active = [...this.running.values()]
     for (const item of active) item.controller.abort(new Error('Mission Runner disposed'))
     await Promise.allSettled(active.map(item => item.handle.settled))
   }
 
   /**
-   * Convert every persisted active phase into recoverable Blocked state.
+   * Convert every persisted active phase owned by this host into recoverable Blocked state.
    * Any interrupted Role Run is first sealed as aborted history. No work auto-resumes.
    */
   async recoverAfterRestart(): Promise<RestartRecoveryResult> {
     const blockedMissionIds: MissionId[] = []
     for (const listed of await this.options.store.listNonTerminal()) {
+      if (this.options.shouldRecoverMission !== undefined && !this.options.shouldRecoverMission(listed)) {
+        continue
+      }
       let current = listed
       while (isMissionPhase(current.status)) {
         const authority = this.options.authorityFor(current)
@@ -523,31 +534,37 @@ export class MissionRunner {
     host: MissionExecutionHost,
     signal: AbortSignal,
   ): Promise<void> {
+    if (signal.aborted) return
     let snapshot = await this.options.kernel.snapshot(missionId, authority)
+    if (signal.aborted) return
     if (snapshot.status === 'CREATED') snapshot = await this.advance(snapshot, authority, 'ANALYZING')
+    if (signal.aborted) return
 
     if (snapshot.status === 'ANALYZING') {
       snapshot = await this.ensureAttemptContext(snapshot, authority, host.evidenceStore)
+      if (signal.aborted) return
       if (protocolVersionOf(snapshot) === 2) {
         const design = await this.runDesignProtocol(snapshot, authority, host, signal)
         snapshot = design.snapshot
-        if (design.paused) return
+        if (design.paused || signal.aborted) return
       }
       snapshot = await this.advance(snapshot, authority, 'PLANNING')
+      if (signal.aborted) return
     }
 
     if (snapshot.status === 'PLANNING') {
       // Rework enters the next attempt at PLANNING; the Gate still requires that attempt's context.
       snapshot = await this.ensureAttemptContext(snapshot, authority, host.evidenceStore)
+      if (signal.aborted) return
       if (protocolVersionOf(snapshot) === 2) {
         const design = await this.runDesignProtocol(snapshot, authority, host, signal)
         snapshot = design.snapshot
-        if (design.paused) return
+        if (design.paused || signal.aborted) return
       }
       if (latestRecord(snapshot, 'plan') === undefined) {
         const planner = await this.executeRole(snapshot, authority, host, 'planner', signal)
         snapshot = planner.snapshot
-        if (planner.paused) return
+        if (planner.paused || signal.aborted) return
         const output = planner.output
         if (output?.outcome === 'needs_decision' && planner.record !== undefined) {
           // Not yet implementing, so a late question opens a new round in this Attempt (ADR 0019).
@@ -562,7 +579,9 @@ export class MissionRunner {
           return
         }
       }
+      if (signal.aborted) return
       snapshot = await this.advance(snapshot, authority, 'IMPLEMENTING')
+      if (signal.aborted) return
     }
 
     if (snapshot.status === 'IMPLEMENTING') {
@@ -571,9 +590,11 @@ export class MissionRunner {
         if (priorDeveloper?.outcome !== 'implemented') {
           const developer = await this.executeRole(snapshot, authority, host, 'developer', signal)
           snapshot = developer.snapshot
-          if (developer.paused) return
+          if (developer.paused || signal.aborted) return
         }
+        if (signal.aborted) return
         const capture = await host.captureImplementation(snapshot, signal)
+        if (signal.aborted) return
         if (!Number.isSafeInteger(capture.implementationSecretCount) || capture.implementationSecretCount < 0) {
           throw new Error('Implementation Capture secret count is invalid')
         }
@@ -597,6 +618,7 @@ export class MissionRunner {
           return
         }
         if (hasSelectedAssuranceProviders(snapshot)) {
+          if (signal.aborted) return
           const frozen = await this.options.kernel.dispatch({
             kind: 'freeze_assurance_subject',
             missionId: snapshot.missionId,
@@ -605,10 +627,12 @@ export class MissionRunner {
             implementationEvidenceRecordId: publishedImplementation.record.recordId,
           }, authority)
           snapshot = await this.options.kernel.snapshot(frozen.missionId, authority)
+          if (signal.aborted) return
           if (host.runAssuranceProviders === undefined) {
             throw new Error('Mission host omitted Assurance Provider execution')
           }
           snapshot = await host.runAssuranceProviders(snapshot, authority, signal)
+          if (signal.aborted) return
         }
       }
       const pendingProviderInvocation = (snapshot.assuranceProviderInvocations ?? []).some(record => (
@@ -616,17 +640,22 @@ export class MissionRunner {
         && (record.state === 'prepared' || record.state === 'begun')
       ))
       if (pendingProviderInvocation) {
+        if (signal.aborted) return
         if (host.runAssuranceProviders === undefined) {
           throw new Error('Mission host omitted Assurance Provider execution')
         }
         snapshot = await host.runAssuranceProviders(snapshot, authority, signal)
+        if (signal.aborted) return
       }
       snapshot = await this.advance(snapshot, authority, 'VERIFYING')
+      if (signal.aborted) return
     }
 
     if (snapshot.status === 'VERIFYING') {
       if (latestRecord(snapshot, 'verification') === undefined) {
+        if (signal.aborted) return
         const verification = await host.runVerifications(snapshot, signal)
+        if (signal.aborted) return
         const outcomes = normalizeVerificationOutcomes(verification.outcomes)
         snapshot = (await this.publishEvidence(snapshot, authority, host.evidenceStore, 'verification', {
           schemaVersion: 1,
@@ -634,24 +663,30 @@ export class MissionRunner {
           outcomes,
         })).snapshot
       }
+      if (signal.aborted) return
       const priorTester = await this.readRoleOutput(snapshot, host.evidenceStore, 'test-report', 'tester')
       if (priorTester?.outcome !== 'assessed') {
         const tester = await this.executeRole(snapshot, authority, host, 'tester', signal)
         snapshot = tester.snapshot
-        if (tester.paused) return
+        if (tester.paused || signal.aborted) return
       }
+      if (signal.aborted) return
       snapshot = await this.advance(snapshot, authority, 'REVIEWING')
+      if (signal.aborted) return
     }
 
     if (snapshot.status === 'REVIEWING') {
+      let evaluatedFreshAssurance = false
       const pendingProviderInvocation = activeAssuranceProviderInvocations(snapshot).some(record => (
         record.state === 'prepared' || record.state === 'begun'
       ))
       if (pendingProviderInvocation) {
+        if (signal.aborted) return
         if (host.runAssuranceProviders === undefined) {
           throw new Error('Mission host omitted Assurance Provider execution')
         }
         snapshot = await host.runAssuranceProviders(snapshot, authority, signal)
+        if (signal.aborted) return
       }
       if (
         hasSelectedAssuranceProviders(snapshot)
@@ -662,6 +697,7 @@ export class MissionRunner {
           ))
         ))
       ) {
+        if (signal.aborted) return
         const evaluated = await this.options.kernel.dispatch({
           kind: 'evaluate_assurance_provider_invocations',
           missionId: snapshot.missionId,
@@ -669,13 +705,29 @@ export class MissionRunner {
           eligibilities: await this.assuranceEligibilities(snapshot, host.evidenceStore),
         }, authority)
         snapshot = await this.options.kernel.snapshot(evaluated.missionId, authority)
+        evaluatedFreshAssurance = true
       }
-      const priorReviewer = await this.readRoleOutput(snapshot, host.evidenceStore, 'review-report', 'reviewer')
+      if (signal.aborted) return
+      const priorReviewerRecord = latestRecord(snapshot, 'review-report')
+      const latestAssuranceAt = (snapshot.assuranceAssessments ?? [])
+        .filter(assessment => assessment.attempt === snapshot.attempt)
+        .map(assessment => Date.parse(assessment.assessedAt))
+        .filter(Number.isFinite)
+        .reduce((max, current) => Math.max(max, current), -Infinity)
+      const reviewerStaleAfterAssurance = evaluatedFreshAssurance || (
+        priorReviewerRecord !== undefined
+        && Number.isFinite(latestAssuranceAt)
+        && Date.parse(priorReviewerRecord.createdAt) < latestAssuranceAt
+      )
+      const priorReviewer = reviewerStaleAfterAssurance
+        ? undefined
+        : await this.readRoleOutput(snapshot, host.evidenceStore, 'review-report', 'reviewer')
       if (priorReviewer?.outcome !== 'reviewed') {
         const reviewer = await this.executeRole(snapshot, authority, host, 'reviewer', signal)
         snapshot = reviewer.snapshot
-        if (reviewer.paused) return
+        if (reviewer.paused || signal.aborted) return
       }
+      if (signal.aborted) return
       if (needsFinalReport(snapshot)) {
         const preliminaryInput = await this.buildGateInput(snapshot, host.evidenceStore, false)
         const preliminaryDecision = evaluateGate(preliminaryInput)
@@ -696,7 +748,9 @@ export class MissionRunner {
           viewOrdinal: snapshot.gateHistory.filter(record => record.attempt === snapshot.attempt).length + 1,
         })).snapshot
       }
+      if (signal.aborted) return
       const input = await this.buildGateInput(snapshot, host.evidenceStore, true)
+      if (signal.aborted) return
       await this.options.kernel.dispatch({
         kind: 'decide_gate',
         missionId: snapshot.missionId,
@@ -760,6 +814,13 @@ export class MissionRunner {
         return { snapshot, paused: true }
       }
 
+      if ((result.workspacePolicyViolations?.length ?? 0) > 0) {
+        const violationDetail = result.workspacePolicyViolations!.join(', ')
+        snapshot = await this.settleFailedRole(snapshot, authority, runId, 'policy-violation', violationDetail)
+        snapshot = await this.block(snapshot, authority, 'policy_violation', violationDetail)
+        return { snapshot, paused: true }
+      }
+
       let output: ContractOutput
       try {
         output = validateContractOutput(contract, result.structured)
@@ -787,15 +848,6 @@ export class MissionRunner {
       }, authority)
       snapshot = await this.options.kernel.snapshot(settled.missionId, authority)
 
-      if ((result.workspacePolicyViolations?.length ?? 0) > 0) {
-        snapshot = await this.block(
-          snapshot,
-          authority,
-          'policy_violation',
-          result.workspacePolicyViolations!.join(', '),
-        )
-        return { snapshot, output, paused: true }
-      }
       if (needsInput(output)) {
         snapshot = await this.block(snapshot, authority, 'needs_input', output.question)
         return { snapshot, output, paused: true }

@@ -560,9 +560,37 @@ describe('ControlPlaneKernel Design Ledger', () => {
     for (const to of ['PLANNING', 'IMPLEMENTING', 'VERIFYING', 'REVIEWING'] as const) {
       revision = (await kernel.dispatch({ kind: 'advance', missionId, expectedRevision: revision, to }, hostAuthority())).revision
     }
+    const baseKinds = [
+      'context',
+      'plan',
+      'implementation',
+      'verification',
+      'test-report',
+      'review-report',
+      'final-report',
+    ] as const
+    for (const [index, kind] of [...baseKinds, 'design-closure'].entries()) {
+      const recordId = `design-evidence-${kind}`
+      revision = (await kernel.dispatch({
+        kind: 'record_evidence',
+        missionId,
+        expectedRevision: revision,
+        record: {
+          recordId,
+          missionId,
+          attempt: 1,
+          kind,
+          schemaVersion: 1,
+          digest: `sha256:${String(index + 1).padStart(64, '0')}`,
+          byteLength: 128,
+          relativePath: `${missionId}/attempt-0001/records/${recordId}.json`,
+          redacted: false,
+          createdAt: '2026-09-29T10:00:00.000Z',
+        },
+      }, hostAuthority())).revision
+    }
     const input = {
-      requiredEvidence: ['context', 'plan', 'implementation', 'test-report', 'review-report']
-        .map(kind => ({ kind, state: 'valid' as const })),
+      requiredEvidence: baseKinds.map(kind => ({ kind, state: 'valid' as const })),
       verifications: (['functional', 'negative', 'regression', 'security'] as const)
         .map(category => ({ category, outcome: 'passed' as const })),
       assuranceResults: [],

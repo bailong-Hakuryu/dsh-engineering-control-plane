@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
-import { mkdir, open } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { chmod, mkdir, open } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
 import { backup, DatabaseSync, type StatementSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { decisionMessageConsumptions } from '../kernel/design-ledger.js'
@@ -273,11 +274,82 @@ async function createDatabaseFile(path: string): Promise<boolean> {
   }
 }
 
-/** Prove an existing Store is safe to open for mutation without changing any source byte. */
-function preflightExistingDatabase(path: string): void {
-  const immutableUrl = pathToFileURL(path)
+const ALLOWED_JOURNAL_MODES = new Set(['wal', 'delete', 'truncate', 'persist'])
+
+function assertJournalMode(value: string): 'wal' | 'delete' | 'truncate' | 'persist' {
+  const normalized = value.toLowerCase()
+  if (!ALLOWED_JOURNAL_MODES.has(normalized)) {
+    throw new TypeError(`Unsupported SQLite journalMode '${value}'`)
+  }
+  return normalized as 'wal' | 'delete' | 'truncate' | 'persist'
+}
+
+interface InspectionHandle {
+  readonly db: DatabaseSync
+  close(): void
+}
+
+/**
+ * Open a Store for read-only inspection without mutating ANY file in the target
+ * directory. When a `-wal` file is present, copy the database and its sidecars
+ * into a private 0o700 temporary directory so SQLite replays the live WAL there
+ * rather than creating/modifying `-shm` in the target directory or silently
+ * falling back to an outdated `immutable=1` view (ECP-H10).
+ */
+function openForInspection(actual: string): InspectionHandle {
+  const walPath = `${actual}-wal`
+  if (existsSync(walPath)) {
+    const tempDir = mkdtempSync(join(tmpdir(), 'dsh-ecp-inspect-'))
+    let db: DatabaseSync | undefined
+    try {
+      const dbName = basename(actual)
+      const copied = join(tempDir, dbName)
+      copyFileSync(actual, copied)
+      copyFileSync(walPath, `${copied}-wal`)
+      if (existsSync(`${actual}-shm`)) {
+        copyFileSync(`${actual}-shm`, `${copied}-shm`)
+      }
+      db = new DatabaseSync(copied)
+      db.exec('PRAGMA query_only = ON')
+      db.exec('PRAGMA trusted_schema = OFF')
+      db.prepare('PRAGMA user_version').get()
+      return {
+        db,
+        close: () => {
+          try {
+            db?.close()
+          } finally {
+            rmSync(tempDir, { recursive: true, force: true })
+          }
+        },
+      }
+    } catch (error) {
+      try {
+        db?.close()
+      } catch {
+        // Ignore close failure while reporting unreadable WAL.
+      }
+      rmSync(tempDir, { recursive: true, force: true })
+      throw new MissionStoreFormatError(
+        'corrupt_store',
+        `Mission database at "${actual}" has an unreadable WAL journal`,
+        { cause: error },
+      )
+    }
+  }
+  const immutableUrl = pathToFileURL(actual)
   immutableUrl.searchParams.set('immutable', '1')
   const db = new DatabaseSync(immutableUrl.href, { readOnly: true })
+  return {
+    db,
+    close: () => db.close(),
+  }
+}
+
+/** Prove an existing Store is safe to open for mutation without changing any source byte. */
+function preflightExistingDatabase(path: string): void {
+  const handle = openForInspection(path)
+  const db = handle.db
   try {
     const integrity = db.prepare('PRAGMA quick_check').get() as { quick_check?: unknown } | undefined
     if (integrity?.quick_check !== 'ok') {
@@ -319,7 +391,7 @@ function preflightExistingDatabase(path: string): void {
       }
     }
   } finally {
-    db.close()
+    handle.close()
   }
 }
 
@@ -391,7 +463,11 @@ async function migrateIfRequired(db: DatabaseSync, path: string, onDisk: number)
     )
   }
 
-  if (onDisk !== 0) await backup(db, backupPath(path, onDisk))
+  if (onDisk !== 0) {
+    const targetBackup = backupPath(path, onDisk)
+    await backup(db, targetBackup)
+    await chmod(targetBackup, 0o600).catch(() => {})
+  }
   beginImmediate(db)
   try {
     // Another host may have created or migrated the Store while this one waited for the lock.
@@ -427,7 +503,7 @@ async function openDatabase(options: SqliteMissionStoreOptions): Promise<{ db: D
   if (!Number.isSafeInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > 2_147_483_647) {
     throw new RangeError('busyTimeoutMs must be an integer between 0 and 2147483647')
   }
-  const journalMode = options.journalMode ?? 'wal'
+  const journalMode = assertJournalMode(options.journalMode ?? 'wal')
   const db = new DatabaseSync(actual)
   try {
     db.exec('PRAGMA foreign_keys = ON')
@@ -655,42 +731,21 @@ export interface LegacySqliteMissionStoreInspection {
   readonly snapshots: readonly MissionSnapshot[]
 }
 
-/**
- * Open a Store for inspection without writing it. A running host's newest
- * commits may still be in the WAL, which an immutable open ignores, so a Store
- * with a WAL file is read through SQLite read-only. If that is impossible (for
- * example the shared-memory file is missing), the immutable view is used.
- */
-function openForInspection(actual: string): DatabaseSync {
-  if (existsSync(`${actual}-wal`)) {
-    let live: DatabaseSync | undefined
-    try {
-      live = new DatabaseSync(actual, { readOnly: true })
-      live.prepare('PRAGMA user_version').get()
-      return live
-    } catch {
-      live?.close()
-    }
-  }
-  const immutableUrl = pathToFileURL(actual)
-  immutableUrl.searchParams.set('immutable', '1')
-  return new DatabaseSync(immutableUrl.href, { readOnly: true })
-}
-
 /** Open a schema 1 or 2 Store read-only, validated against its own schema, so the doctor can diagnose it. */
 export function inspectLegacySqliteMissionStore(path: string): LegacySqliteMissionStoreInspection {
   const actual = resolve(path)
-  const db = openForInspection(actual)
+  const handle = openForInspection(actual)
+  const db = handle.db
   try {
     const integrity = db.prepare('PRAGMA quick_check').get() as { quick_check?: unknown } | undefined
     if (integrity?.quick_check !== 'ok') {
       throw new MissionStoreFormatError('corrupt_store', `Mission database at "${actual}" failed quick_check`)
     }
     const schemaVersion = integerField(db.prepare('PRAGMA user_version').get(), 'user_version')
+    const applicationId = integerField(db.prepare('PRAGMA application_id').get(), 'application_id')
     if (schemaVersion !== 1 && schemaVersion !== 2) {
       throw new MissionStoreFormatError('unsupported_format', `Mission database at "${actual}" is not a schema 1 or 2 Store`)
     }
-    const applicationId = integerField(db.prepare('PRAGMA application_id').get(), 'application_id')
     if (applicationId !== MISSION_STORE_APPLICATION_ID) {
       throw new MissionStoreFormatError('corrupt_store', `Mission database at "${actual}" has a foreign application id`)
     }
@@ -702,14 +757,15 @@ export function inspectLegacySqliteMissionStore(path: string): LegacySqliteMissi
     `).all() as unknown as MissionRow[]
     return { schemaVersion, snapshots: rows.map(row => decodeSnapshot(row, actual)) }
   } finally {
-    db.close()
+    handle.close()
   }
 }
 
 /** Open an existing database read-only and validate its complete current format. */
 export function inspectSqliteMissionStore(path: string): SqliteMissionStoreInspection {
   const actual = resolve(path)
-  const db = openForInspection(actual)
+  const handle = openForInspection(actual)
+  const db = handle.db
   try {
     const integrity = db.prepare('PRAGMA quick_check').get() as { quick_check?: unknown } | undefined
     const quickCheck = typeof integrity?.quick_check === 'string' ? integrity.quick_check : 'invalid-result'
@@ -718,6 +774,15 @@ export function inspectSqliteMissionStore(path: string): SqliteMissionStoreInspe
     }
     const schemaVersion = integerField(db.prepare('PRAGMA user_version').get(), 'user_version')
     const applicationId = integerField(db.prepare('PRAGMA application_id').get(), 'application_id')
+    if (schemaVersion === 0) {
+      throw new MissionStoreFormatError(
+        'corrupt_store',
+        `Mission database at "${actual}" contains an unversioned or foreign schema`,
+      )
+    }
+    if (applicationId !== MISSION_STORE_APPLICATION_ID) {
+      throw new MissionStoreFormatError('corrupt_store', `Mission database at "${actual}" has a foreign application id`)
+    }
     if (schemaVersion < MISSION_STORE_SCHEMA_VERSION) {
       throw new MissionStoreFormatError(
         'unsupported_format',
@@ -745,6 +810,6 @@ export function inspectSqliteMissionStore(path: string): SqliteMissionStoreInspe
       decisionMessages: decisionMessages.map(decodeDecisionMessage),
     }
   } finally {
-    db.close()
+    handle.close()
   }
 }

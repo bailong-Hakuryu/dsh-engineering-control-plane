@@ -30,6 +30,8 @@ const OPTION_ID = /^[A-F]$/u
 const MAX_QUESTION_CHARS = 2_000
 const MAX_LABEL_CHARS = 300
 const MAX_TEXT_CHARS = 2_000
+const MAX_PLANNER_CHOICES = 128
+const RESERVED_CLOSURE_PREFIX = 'design.closure.'
 
 /** What the Runner must do next to close the design of the current phase. */
 export type DesignStep = 'planner_design' | 'design_review' | 'closed'
@@ -121,6 +123,9 @@ function subjectKey(value: unknown, label: string): string {
   if (typeof value !== 'string' || !SUBJECT_KEY.test(value)) {
     throw new Error(`${label} must be a lowercase key of letters, digits, '.', '_' or '-'`)
   }
+  if (value.startsWith(RESERVED_CLOSURE_PREFIX)) {
+    throw new Error(`${label} cannot use reserved prefix '${RESERVED_CLOSURE_PREFIX}'`)
+  }
   return value
 }
 
@@ -171,6 +176,9 @@ export function validateDesignDrafts(
       ),
     }
   })
+  if (ledger.plannerChoices.length + plannerChoices.length > MAX_PLANNER_CHOICES) {
+    throw new Error(`plannerChoices would exceed maximum of ${MAX_PLANNER_CHOICES} entries`)
+  }
   const detachedChoices = plannerChoices.map((choice, index) => {
     const label = `plannerChoices[${index}]`
     const key = subjectKey(choice.subjectKey, `${label}.subjectKey`)
@@ -193,6 +201,10 @@ export function designBudgetViolation(
   questionCount: number,
   budgets: EffectiveDesignBudgets,
 ): string | undefined {
+  const maxTotalRounds = Math.max(budgets.maxRounds * 4, 64)
+  if (ledger.rounds.length + 1 > maxTotalRounds) {
+    return `A new Design Round would exceed the total round ceiling ${maxTotalRounds}`
+  }
   if (questionCount === 0) return undefined
   const questionRounds = ledger.rounds.filter(round => round.source !== 'closure' && round.decisionIds.length > 0).length
   if (questionRounds + 1 > budgets.maxRounds) {
@@ -251,11 +263,30 @@ export interface LedgerDecisionMessages {
  * Session, digests, or revision cannot come from one `decide` command; such a
  * message is reported as conflicting instead of being derived.
  */
+function requireConsumptionField(value: unknown, label: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new TypeError(`Decision Message consumption ${label} must be a non-empty string`)
+  }
+  return value
+}
+
 export function inspectLedgerDecisionMessages(snapshot: MissionSnapshot): LedgerDecisionMessages {
   const byMessage = new Map<string, DecisionMessageConsumption>()
   const conflicting = new Set<string>()
   for (const resolution of snapshot.designLedger?.resolutions ?? []) {
+    if (typeof resolution !== 'object' || resolution === null || typeof resolution.authority !== 'object' || resolution.authority === null) {
+      throw new TypeError('Decision Resolution authority is missing or malformed')
+    }
     const derived = decisionMessageConsumption(snapshot.missionId, resolution.authority, resolution.resolvedAt)
+    requireConsumptionField(derived.messageId, 'messageId')
+    requireConsumptionField(derived.missionId, 'missionId')
+    requireConsumptionField(derived.sessionId, 'sessionId')
+    requireConsumptionField(derived.messageDigest, 'messageDigest')
+    requireConsumptionField(derived.frontierDigest, 'frontierDigest')
+    requireConsumptionField(derived.consumedAt, 'consumedAt')
+    if (!Number.isSafeInteger(derived.missionRevision) || derived.missionRevision < 1) {
+      throw new TypeError('Decision Message consumption missionRevision must be a positive safe integer')
+    }
     const prior = byMessage.get(derived.messageId)
     if (prior === undefined) {
       byMessage.set(derived.messageId, derived)
@@ -264,6 +295,7 @@ export function inspectLedgerDecisionMessages(snapshot: MissionSnapshot): Ledger
       || prior.messageDigest !== derived.messageDigest
       || prior.frontierDigest !== derived.frontierDigest
       || prior.missionRevision !== derived.missionRevision
+      || prior.consumedAt !== derived.consumedAt
     ) {
       conflicting.add(derived.messageId)
     }

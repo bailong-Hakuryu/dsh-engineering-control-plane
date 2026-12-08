@@ -1,6 +1,6 @@
 /**
  * Browser half of the Engineering Control Plane for the Harness Web client
- * module system. It only replaces the generic rows of the five Mission tools
+ * module system. It only replaces the generic rows of the six Mission tools
  * with purpose-built cards; it holds no authority, calls no Service, and reads
  * nothing beyond the tool-call blocks the conversation already has.
  */

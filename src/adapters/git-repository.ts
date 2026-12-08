@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
-import { lstat, readFile, realpath } from 'node:fs/promises'
-import { isAbsolute, resolve, sep } from 'node:path'
+import { constants as fsConstants } from 'node:fs'
+import { lstat, open, realpath } from 'node:fs/promises'
+import { dirname, isAbsolute, resolve, sep } from 'node:path'
 import {
   computeAssuranceProducedChangeFingerprintV1,
   computeAssuranceWorkspaceFingerprintV1,
@@ -30,6 +31,44 @@ const DEFAULT_COMMAND_TIMEOUT_MS = 30_000
 const DEFAULT_MAX_UNTRACKED_FILES = 256
 const DEFAULT_MAX_UNTRACKED_BYTES = 32 * 1024 * 1024
 
+/** Disable repo-controlled Git execution hooks/filters on every host Git invocation. */
+const SAFE_GIT_CONFIG_ARGS = [
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.untrackedCache=false',
+  '-c', 'diff.external=',
+  '-c', 'core.hooksPath=',
+  '-c', 'core.pager=cat',
+] as const
+
+const NON_SECRET_TYPE_VALUES = new Set([
+  'string',
+  'number',
+  'boolean',
+  'unknown',
+  'never',
+  'any',
+  'void',
+  'null',
+  'undefined',
+  'object',
+  'symbol',
+  'bigint',
+  'true',
+  'false',
+  'Record',
+  'Readonly',
+  'Promise',
+  'Array',
+  'string,',
+  'number,',
+  'boolean,',
+  'string;',
+  'number;',
+  'boolean;',
+  'string|undefined',
+  'string|null',
+])
+
 function sha256(value: string | Uint8Array): string {
   return `sha256:${createHash('sha256').update(value).digest('hex')}`
 }
@@ -44,7 +83,32 @@ function assertInside(root: string, candidate: string): void {
   }
 }
 
-/** Redact common assignment, bearer-token, and private-key forms before Evidence persistence. */
+/** Verify no ancestor segment is a symlink/junction and that the canonical parent stays inside root. */
+async function assertNoSymlinkEscape(canonicalRoot: string, relativeGitPath: string): Promise<string> {
+  const segments = relativeGitPath.split('/')
+  if (segments.length === 0 || segments.some(segment => segment.length === 0 || segment === '.' || segment === '..')) {
+    throw new Error('Git reported an invalid relative path')
+  }
+  let current = canonicalRoot
+  for (let index = 0; index < segments.length; index += 1) {
+    current = resolve(current, segments[index]!)
+    assertInside(canonicalRoot, current)
+    const entry = await lstat(current)
+    if (entry.isSymbolicLink()) {
+      throw new Error('Git path traverses a symbolic link')
+    }
+    if (index < segments.length - 1 && !entry.isDirectory()) {
+      throw new Error('Git ancestor path is not a directory')
+    }
+  }
+  const canonicalParent = await realpath(dirname(current))
+  assertInside(canonicalRoot, canonicalParent)
+  const canonicalTarget = await realpath(current)
+  assertInside(canonicalRoot, canonicalTarget)
+  return current
+}
+
+/** Redact common assignment, bearer-token, prefixed-credential, and private-key forms before Evidence persistence. */
 export function redactPotentialSecrets(text: string): { readonly text: string; readonly count: number } {
   let count = 0
   const replace = (_match: string, prefix = ''): string => {
@@ -60,10 +124,40 @@ export function redactPotentialSecrets(text: string): { readonly text: string; r
     (match, prefix: string) => replace(match, prefix),
   )
   redacted = redacted.replace(
-    /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|secret|token)\s*[:=]\s*["']?)([^\s"'\\]+)/giu,
-    (match, prefix: string) => replace(match, prefix),
+    /\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:sk|rk|xox[baprs])-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/gu,
+    match => replace(match),
+  )
+  redacted = redacted.replace(
+    /((?:[A-Za-z0-9_]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|secret|token))\s*([:=])\s*["']?)([^\s"'\\,;()[\]{}]+)/giu,
+    (match, prefix: string, operator: string, value: string) => {
+      if (value === '[REDACTED]') return match
+      // Avoid flagging TypeScript type annotations such as `token: string` when unquoted after `:`.
+      if (operator === ':' && !prefix.endsWith('"') && !prefix.endsWith("'") && NON_SECRET_TYPE_VALUES.has(value)) {
+        return match
+      }
+      return replace(match, prefix)
+    },
   )
   return { text: redacted, count }
+}
+
+/**
+ * Redact secrets across the entire unified diff so none reach Evidence, while
+ * counting `implementationSecretCount` only on added `+` lines (excluding `+++`
+ * headers, context lines, and deleted `-` lines so removing a secret is not blocked).
+ */
+export function redactTrackedDiffSecrets(diffText: string): { readonly text: string; readonly addedSecretCount: number } {
+  // Handle multiline private keys first by scanning added-line regions.
+  const lines = diffText.split('\n')
+  const addedLines: string[] = []
+  for (const line of lines) {
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      addedLines.push(line.slice(1))
+    }
+  }
+  const addedOnly = redactPotentialSecrets(addedLines.join('\n'))
+  const fullRedacted = redactPotentialSecrets(diffText)
+  return { text: fullRedacted.text, addedSecretCount: addedOnly.count }
 }
 
 /** Git-backed Repository Identity, workspace inspection, and Implementation Evidence Adapter. */
@@ -93,7 +187,12 @@ export class GitRepositoryAdapter implements RepositoryObserver {
     const observation = await this.observe(canonicalRoot, signal)
     const status = await this.status(canonicalRoot, signal)
     if (status.length > 0) throw new Error('mission_start requires a clean Git worktree and index')
-    return { canonicalRoot, ...observation }
+    return {
+      canonicalRoot,
+      branch: observation.branch,
+      head: observation.head,
+      workspaceFingerprint: observation.workspaceFingerprint,
+    }
   }
 
   /** Resolve only canonical worktree ownership for Status/control calls, even when the worktree is dirty. */
@@ -114,10 +213,13 @@ export class GitRepositoryAdapter implements RepositoryObserver {
     const head = firstLine((await this.git(['rev-parse', 'HEAD'], canonicalRoot, signal)).stdout)
     if (!/^[0-9a-f]{40,64}$/u.test(head)) throw new Error('Git returned an invalid HEAD object id')
     const status = await this.status(canonicalRoot, signal)
+    const workspaceFingerprint = computeAssuranceWorkspaceFingerprintV1({ branch, head, status })
+    const contentFingerprint = await this.computeContentFingerprint(canonicalRoot, branch, head, status, signal)
     return {
       branch,
       head,
-      workspaceFingerprint: computeAssuranceWorkspaceFingerprintV1({ branch, head, status }),
+      workspaceFingerprint,
+      contentFingerprint,
     }
   }
 
@@ -126,14 +228,15 @@ export class GitRepositoryAdapter implements RepositoryObserver {
     repository: RepositoryIdentity,
     signal: AbortSignal,
   ): Promise<ImplementationCapture> {
-    const current = await this.observe(repository.canonicalRoot, signal)
+    const canonicalRoot = await realpath(repository.canonicalRoot)
+    const current = await this.observe(canonicalRoot, signal)
     const workspacePolicyViolations: string[] = []
     if (current.branch !== repository.branch) workspacePolicyViolations.push('git_branch_changed')
     if (current.head !== repository.head) workspacePolicyViolations.push('git_head_changed')
 
     const diffResult = await this.options.commands.execute({
-      argv: [this.gitCommand, 'diff', '--binary', '--no-ext-diff', 'HEAD', '--'],
-      cwd: repository.canonicalRoot,
+      argv: [this.gitCommand, ...SAFE_GIT_CONFIG_ARGS, 'diff', '--binary', '--no-ext-diff', '--no-textconv', 'HEAD', '--'],
+      cwd: canonicalRoot,
       timeoutMs: this.commandTimeoutMs,
       signal,
     })
@@ -141,11 +244,11 @@ export class GitRepositoryAdapter implements RepositoryObserver {
     if (diffResult.stdoutTruncated || diffResult.stderrTruncated) {
       workspacePolicyViolations.push('implementation_diff_truncated')
     }
-    const redactedDiff = redactPotentialSecrets(diffResult.stdout)
+    const redactedDiff = redactTrackedDiffSecrets(diffResult.stdout)
 
     const untrackedResult = await this.options.commands.execute({
-      argv: [this.gitCommand, 'ls-files', '--others', '--exclude-standard', '-z'],
-      cwd: repository.canonicalRoot,
+      argv: [this.gitCommand, ...SAFE_GIT_CONFIG_ARGS, 'ls-files', '--others', '--exclude-standard', '-z'],
+      cwd: canonicalRoot,
       timeoutMs: this.commandTimeoutMs,
       signal,
     })
@@ -158,29 +261,41 @@ export class GitRepositoryAdapter implements RepositoryObserver {
 
     const untracked: UntrackedEvidence[] = []
     let untrackedBytes = 0
-    let secretCount = redactedDiff.count
+    let secretCount = redactedDiff.addedSecretCount
     for (const path of paths.slice(0, this.maxUntrackedFiles)) {
-      const absolute = resolve(repository.canonicalRoot, ...path.split('/'))
+      if (signal.aborted) throw new Error('Git implementation capture was aborted')
       try {
-        assertInside(repository.canonicalRoot, absolute)
-        const before = await lstat(absolute)
-        if (!before.isFile()) {
-          workspacePolicyViolations.push(`untracked_non_regular:${path}`)
-          continue
-        }
-        if (untrackedBytes + before.size > this.maxUntrackedBytes) {
-          workspacePolicyViolations.push('untracked_byte_budget_exceeded')
-          break
-        }
-        const bytes = await readFile(absolute)
-        const after = await lstat(absolute)
-        if (
-          before.size !== after.size
-          || before.mtimeMs !== after.mtimeMs
-          || (before.ino !== 0 && after.ino !== 0 && before.ino !== after.ino)
-        ) {
-          workspacePolicyViolations.push(`untracked_file_changed_during_capture:${path}`)
-          continue
+        const absolute = await assertNoSymlinkEscape(canonicalRoot, path)
+        const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0)
+        const handle = await open(absolute, openFlags)
+        let bytes: Buffer
+        try {
+          const before = await handle.stat()
+          if (!before.isFile()) {
+            workspacePolicyViolations.push(`untracked_non_regular:${path}`)
+            continue
+          }
+          if (untrackedBytes + before.size > this.maxUntrackedBytes) {
+            workspacePolicyViolations.push('untracked_byte_budget_exceeded')
+            break
+          }
+          bytes = await handle.readFile()
+          if (untrackedBytes + bytes.byteLength > this.maxUntrackedBytes) {
+            workspacePolicyViolations.push('untracked_byte_budget_exceeded')
+            break
+          }
+          const after = await lstat(absolute)
+          if (
+            after.isSymbolicLink()
+            || before.size !== after.size
+            || before.mtimeMs !== after.mtimeMs
+            || (before.ino !== 0 && after.ino !== 0 && before.ino !== after.ino)
+          ) {
+            workspacePolicyViolations.push(`untracked_file_changed_during_capture:${path}`)
+            continue
+          }
+        } finally {
+          await handle.close()
         }
         untrackedBytes += bytes.byteLength
         const binary = bytes.includes(0)
@@ -212,7 +327,11 @@ export class GitRepositoryAdapter implements RepositoryObserver {
       payload: {
         schemaVersion: 1,
         baseline: repository,
-        observed: current,
+        observed: {
+          branch: current.branch,
+          head: current.head,
+          workspaceFingerprint: current.workspaceFingerprint,
+        },
         trackedDiff: redactedDiff.text,
         trackedDiffTruncated: diffResult.stdoutTruncated,
         untracked,
@@ -233,6 +352,95 @@ export class GitRepositoryAdapter implements RepositoryObserver {
     }
   }
 
+  /** Return changed/untracked paths matching a fixed set of sensitive package-manager files relative to HEAD. */
+  async changedSensitiveFiles(
+    canonicalRoot: string,
+    head: string,
+    candidates: readonly string[],
+    signal: AbortSignal,
+  ): Promise<readonly string[]> {
+    const root = await realpath(canonicalRoot)
+    const diff = await this.options.commands.execute({
+      argv: [this.gitCommand, ...SAFE_GIT_CONFIG_ARGS, 'diff', '--name-only', '--no-ext-diff', '--no-textconv', head, '--', ...candidates],
+      cwd: root,
+      timeoutMs: this.commandTimeoutMs,
+      signal,
+    })
+    this.requireGitExit(diff, 'inspect sensitive repository files')
+    const untracked = await this.options.commands.execute({
+      argv: [this.gitCommand, ...SAFE_GIT_CONFIG_ARGS, 'ls-files', '--others', '--exclude-standard', '--', ...candidates],
+      cwd: root,
+      timeoutMs: this.commandTimeoutMs,
+      signal,
+    })
+    this.requireGitExit(untracked, 'inspect untracked sensitive repository files')
+    const changed = [
+      ...diff.stdout.split(/\r?\n/u),
+      ...untracked.stdout.split(/\r?\n/u),
+    ].map(line => line.trim()).filter(Boolean)
+    return [...new Set(changed)].sort()
+  }
+
+  private async computeContentFingerprint(
+    canonicalRoot: string,
+    branch: string,
+    head: string,
+    status: string,
+    signal: AbortSignal,
+  ): Promise<string> {
+    if (status.length === 0) {
+      return computeAssuranceWorkspaceFingerprintV1({ branch, head, status })
+    }
+    const diffResult = await this.options.commands.execute({
+      argv: [this.gitCommand, ...SAFE_GIT_CONFIG_ARGS, 'diff', '--binary', '--no-ext-diff', '--no-textconv', 'HEAD', '--'],
+      cwd: canonicalRoot,
+      timeoutMs: this.commandTimeoutMs,
+      signal,
+    })
+    this.requireGitExit(diffResult, 'hash tracked worktree diff')
+    const untrackedResult = await this.options.commands.execute({
+      argv: [this.gitCommand, ...SAFE_GIT_CONFIG_ARGS, 'ls-files', '--others', '--exclude-standard', '-z'],
+      cwd: canonicalRoot,
+      timeoutMs: this.commandTimeoutMs,
+      signal,
+    })
+    this.requireGitExit(untrackedResult, 'hash untracked worktree files')
+    const root = await realpath(canonicalRoot)
+    const paths = untrackedResult.stdout.split('\0').filter(Boolean)
+    const hash = createHash('sha256')
+    hash.update(`${branch}\0${head}\0${status}\0`)
+    hash.update(sha256(diffResult.stdout))
+    hash.update(`\0${String(diffResult.stdoutTruncated)}\0`)
+    let budgetedBytes = 0
+    for (const path of paths.slice(0, this.maxUntrackedFiles)) {
+      if (signal.aborted) throw new Error('Git workspace observation was aborted')
+      hash.update(`${path}\0`)
+      try {
+        const absolute = await assertNoSymlinkEscape(root, path)
+        const handle = await open(absolute, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
+        try {
+          const stats = await handle.stat()
+          if (!stats.isFile()) {
+            hash.update('non-regular\0')
+            continue
+          }
+          if (budgetedBytes + stats.size > this.maxUntrackedBytes) {
+            hash.update(`over-budget:${stats.size}:${stats.mtimeMs}\0`)
+            continue
+          }
+          const bytes = await handle.readFile()
+          budgetedBytes += bytes.byteLength
+          hash.update(`${sha256(bytes)}\0`)
+        } finally {
+          await handle.close()
+        }
+      } catch {
+        hash.update('unreadable\0')
+      }
+    }
+    return `sha256:${hash.digest('hex')}`
+  }
+
   private async status(root: string, signal: AbortSignal): Promise<string> {
     return (await this.git(
       ['status', '--porcelain=v2', '-z', '--untracked-files=all'],
@@ -243,7 +451,7 @@ export class GitRepositoryAdapter implements RepositoryObserver {
 
   private async git(args: readonly string[], cwd: string, signal: AbortSignal): Promise<CommandExecutionResult> {
     const result = await this.options.commands.execute({
-      argv: [this.gitCommand, ...args],
+      argv: [this.gitCommand, ...SAFE_GIT_CONFIG_ARGS, ...args],
       cwd,
       timeoutMs: this.commandTimeoutMs,
       signal,

@@ -42,6 +42,7 @@ import type {
   MissionSnapshot,
   RoleAssignment,
   RoleName,
+  StartMissionInput,
   WriteLeaseState,
 } from './types.js'
 
@@ -432,24 +433,103 @@ function releaseWriteLease(snapshot: MissionSnapshot, releasedAt: string): Write
   }
 }
 
+const MAX_OBJECTIVE_CHARS = 32_768
+const MAX_CONTEXT_CHARS = 65_536
+const MAX_LIST_ITEMS = 64
+const MAX_LIST_ITEM_CHARS = 2_000
+const REQUIRED_GATE_VERIFICATION_CATEGORIES = ['functional', 'negative', 'regression', 'security'] as const
+const REQUIRED_GATE_EVIDENCE_KINDS = ['context', 'plan', 'implementation', 'verification', 'test-report', 'review-report', 'final-report'] as const
+
+function validateStartInput(input: StartMissionInput): {
+  readonly objective: string
+  readonly context?: string
+  readonly acceptanceCriteria: readonly string[]
+  readonly constraints: readonly string[]
+} {
+  if (typeof input.objective !== 'string' || input.objective.trim().length === 0) {
+    throw new TypeError('Mission objective must be a non-empty string')
+  }
+  if (input.objective.length > MAX_OBJECTIVE_CHARS) {
+    throw new TypeError(`Mission objective exceeds ${MAX_OBJECTIVE_CHARS} characters`)
+  }
+  if (input.context !== undefined) {
+    if (typeof input.context !== 'string') throw new TypeError('Mission context must be a string')
+    if (input.context.length > MAX_CONTEXT_CHARS) {
+      throw new TypeError(`Mission context exceeds ${MAX_CONTEXT_CHARS} characters`)
+    }
+  }
+  const validateList = (items: readonly string[] | undefined, label: string): readonly string[] => {
+    const list = items ?? []
+    if (!Array.isArray(list) || list.length > MAX_LIST_ITEMS) {
+      throw new TypeError(`Mission ${label} exceeds ${MAX_LIST_ITEMS} items`)
+    }
+    return list.map((item, index) => {
+      if (typeof item !== 'string' || item.trim().length === 0 || item.length > MAX_LIST_ITEM_CHARS) {
+        throw new TypeError(`Mission ${label}[${index}] must be a bounded non-empty string`)
+      }
+      return item
+    })
+  }
+  return {
+    objective: input.objective,
+    ...input.context === undefined ? {} : { context: input.context },
+    acceptanceCriteria: validateList(input.acceptanceCriteria, 'acceptanceCriteria'),
+    constraints: validateList(input.constraints, 'constraints'),
+  }
+}
+
+function sameStartInput(
+  snapshot: MissionSnapshot,
+  input: ReturnType<typeof validateStartInput>,
+): boolean {
+  return snapshot.objective === input.objective
+    && snapshot.context === input.context
+    && snapshot.acceptanceCriteria.length === input.acceptanceCriteria.length
+    && snapshot.acceptanceCriteria.every((item, index) => item === input.acceptanceCriteria[index])
+    && snapshot.constraints.length === input.constraints.length
+    && snapshot.constraints.every((item, index) => item === input.constraints[index])
+}
+
 function requireIndexableEvidence(
   snapshot: MissionSnapshot,
   record: EvidenceRecord,
   expectedKind?: string,
-): void {
-  const belongsToAttempt = record.missionId === snapshot.missionId && record.attempt === snapshot.attempt
+): EvidenceRecord {
+  const validShape = typeof record === 'object' && record !== null
+    && typeof record.recordId === 'string' && record.recordId.trim().length > 0
+    && typeof record.kind === 'string' && record.kind.trim().length > 0
+    && Number.isSafeInteger(record.schemaVersion) && record.schemaVersion >= 1
+    && typeof record.digest === 'string' && SHA256.test(record.digest)
+    && Number.isSafeInteger(record.byteLength) && record.byteLength >= 0
+    && typeof record.relativePath === 'string' && record.relativePath.trim().length > 0
+    && !record.relativePath.includes('\\') && !record.relativePath.includes('..')
+    && typeof record.redacted === 'boolean'
+    && typeof record.createdAt === 'string' && record.createdAt.trim().length > 0
+  const belongsToAttempt = validShape && record.missionId === snapshot.missionId && record.attempt === snapshot.attempt
   const hasExpectedKind = expectedKind === undefined || record.kind === expectedKind
-  const duplicate = snapshot.evidence.records.some(current => current.recordId === record.recordId)
-  if (!belongsToAttempt || !hasExpectedKind || duplicate) {
+  const duplicate = validShape && snapshot.evidence.records.some(current => current.recordId === record.recordId)
+  if (!validShape || !belongsToAttempt || !hasExpectedKind || duplicate) {
     throw new MissionError(
       'invalid_evidence',
-      `Evidence Record '${record.recordId}' cannot be indexed for this Mission Attempt`,
+      `Evidence Record '${String(record?.recordId ?? '')}' cannot be indexed for this Mission Attempt`,
       {
         missionId: snapshot.missionId,
         status: snapshot.status,
         currentRevision: snapshot.revision,
       },
     )
+  }
+  return {
+    recordId: record.recordId,
+    missionId: record.missionId,
+    attempt: record.attempt,
+    kind: record.kind,
+    schemaVersion: record.schemaVersion,
+    digest: record.digest,
+    byteLength: record.byteLength,
+    relativePath: record.relativePath,
+    redacted: record.redacted,
+    createdAt: record.createdAt,
   }
 }
 
@@ -490,6 +570,7 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
         requireAction(authority, 'start')
 
         const holderId = requireLeaseHolderId(authority)
+        const validatedInput = validateStartInput(command.input)
         const acceptance = await options.store.acceptStart(
           command.idempotencyKey,
           authority.repository.canonicalRoot,
@@ -514,10 +595,10 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
                 holderId,
                 acquiredAt: acceptedAt,
               },
-              objective: command.input.objective,
-              ...command.input.context === undefined ? {} : { context: command.input.context },
-              acceptanceCriteria: command.input.acceptanceCriteria ?? [],
-              constraints: command.input.constraints ?? [],
+              objective: validatedInput.objective,
+              ...validatedInput.context === undefined ? {} : { context: validatedInput.context },
+              acceptanceCriteria: [...validatedInput.acceptanceCriteria],
+              constraints: [...validatedInput.constraints],
               effectivePolicy: policy,
               effectivePolicyDigest: policy.digest,
               ...policy.design === undefined
@@ -546,10 +627,10 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
                 kind: 'initial',
                 submittedBy: authority.principalId,
                 submittedAt: acceptedAt,
-                objective: command.input.objective,
-                ...command.input.context === undefined ? {} : { context: command.input.context },
-                acceptanceCriteria: command.input.acceptanceCriteria ?? [],
-                constraints: command.input.constraints ?? [],
+                objective: validatedInput.objective,
+                ...validatedInput.context === undefined ? {} : { context: validatedInput.context },
+                acceptanceCriteria: [...validatedInput.acceptanceCriteria],
+                constraints: [...validatedInput.constraints],
               }],
               roleRuns: [],
               evidence: { records: [] },
@@ -570,6 +651,20 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
             },
           )
         }
+        if (acceptance.kind === 'replayed') {
+          requireRepository(acceptance.snapshot, authority)
+          if (!sameStartInput(acceptance.snapshot, validatedInput)) {
+            throw new MissionError(
+              'illegal_transition',
+              `Idempotency key '${command.idempotencyKey}' was already used with different Mission inputs`,
+              {
+                missionId: acceptance.snapshot.missionId,
+                status: acceptance.snapshot.status,
+                currentRevision: acceptance.snapshot.revision,
+              },
+            )
+          }
+        }
         return receipt(acceptance.snapshot)
       }
 
@@ -588,7 +683,21 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
               },
             )
           }
-          requireIndexableEvidence(
+          const hasBegunExternalAssurance = (current.assuranceProviderInvocations ?? []).some(invocation => (
+            invocation.attempt === current.attempt && invocation.state === 'begun'
+          ))
+          if (hasBegunExternalAssurance) {
+            throw new MissionError(
+              'illegal_transition',
+              `Mission '${current.missionId}' cannot commit cancellation while an external Assurance invocation is still begun`,
+              {
+                missionId: current.missionId,
+                status: current.status,
+                currentRevision: current.revision,
+              },
+            )
+          }
+          const detachedFinalEvidence = requireIndexableEvidence(
             current,
             command.finalRepositoryEvidence,
             'cancellation-repository-state',
@@ -612,10 +721,10 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
               ...command.reason === undefined ? {} : { reason: command.reason },
               requestedBy: authority.principalId,
               requestedAt,
-              repositoryEvidenceRecordId: command.finalRepositoryEvidence.recordId,
+              repositoryEvidenceRecordId: detachedFinalEvidence.recordId,
             },
             evidence: {
-              records: [...current.evidence.records, command.finalRepositoryEvidence],
+              records: [...current.evidence.records, detachedFinalEvidence],
             },
             writeLease: releaseWriteLease(current, requestedAt),
             updatedAt: requestedAt,
@@ -658,7 +767,10 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
 
       if (command.kind === 'block') {
         const restartRecovery = command.reason.code === 'host_restarted' && authority.actions.includes('recover')
-        const cancellationRecovery = command.sealLiveRoleRuns !== undefined && authority.actions.includes('cancel')
+        const cancellationRecovery = command.reason.code === 'evidence_incomplete'
+          && command.sealLiveRoleRuns !== undefined
+          && command.sealLiveRoleRuns.stopReason === 'cancellation-evidence-failed'
+          && authority.actions.includes('cancel')
         if (!restartRecovery && !cancellationRecovery) requireAction(authority, 'orchestrate')
         const result = await options.store.update(command.missionId, command.expectedRevision, current => {
           requireRepository(current, authority)
@@ -740,6 +852,23 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
           }
           if (current.blocked.reason.code === 'design_budget_exhausted') {
             throw designPhaseError(current, `Mission '${current.missionId}' exhausted its Design Budget and can only be cancelled`)
+          }
+          const nonRetryableAssuranceBlock = current.blocked.reason.code !== 'needs_input'
+            && current.blocked.resumeStatus === 'REVIEWING'
+            && hasSelectedAssuranceProviders(current)
+            && current.gate?.kind === 'blocked'
+            && current.gate.reasons.some(reason => reason.code === 'assurance_indeterminate')
+            && retryableExternalAssuranceInvocations(current).length === 0
+          if (nonRetryableAssuranceBlock) {
+            throw new MissionError(
+              'illegal_transition',
+              `Mission '${current.missionId}' is blocked by a non-retryable Assurance result and can only be cancelled`,
+              {
+                missionId: current.missionId,
+                status: current.status,
+                currentRevision: current.revision,
+              },
+            )
           }
           const resumedAt = options.now()
           const retryableInvocations = retryableExternalAssuranceInvocations(current)
@@ -937,6 +1066,7 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
         requireAction(authority, 'orchestrate')
         const result = await options.store.update(command.missionId, command.expectedRevision, current => {
           requireRepository(current, authority)
+          requireWriteLease(current, authority)
           const invocationIndex = preparedAssuranceProviderInvocationIndex(current, command.invocationId)
           const begunAt = options.now()
           return {
@@ -964,6 +1094,7 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
         }
         const result = await options.store.update(command.missionId, command.expectedRevision, current => {
           requireRepository(current, authority)
+          requireWriteLease(current, authority)
           const invocationIndex = unavailableAssuranceProviderInvocationIndex(
             current,
             command.invocationId,
@@ -1014,6 +1145,7 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
           : undefined
         const result = await options.store.update(command.missionId, command.expectedRevision, current => {
           requireRepository(current, authority)
+          requireWriteLease(current, authority)
           const invocationIndex = begunAssuranceProviderInvocationIndex(current, command.invocationId)
           const begunInvocation = current.assuranceProviderInvocations?.[invocationIndex]
           if (begunInvocation?.state !== 'begun') throw new Error('Unreachable begun invocation')
@@ -1039,7 +1171,7 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
                 },
               )
             }
-            requireIndexableEvidence(
+            const detachedSubmissionEvidence = requireIndexableEvidence(
               current,
               terminalOutcome.evidenceRecord,
               'assurance-provider-submission',
@@ -1056,7 +1188,7 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
                       outcome: {
                         kind: 'sealed_submission' as const,
                         submissionDigest: terminalOutcome.submissionDigest,
-                        evidenceRecordId: terminalOutcome.evidenceRecord.recordId,
+                        evidenceRecordId: detachedSubmissionEvidence.recordId,
                         claimedOutcome: terminalOutcome.claimedOutcome,
                         ...terminalOutcome.externalAssessmentId === undefined
                           ? {}
@@ -1066,7 +1198,7 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
                   : record
               )),
               evidence: {
-                records: [...current.evidence.records, terminalOutcome.evidenceRecord],
+                records: [...current.evidence.records, detachedSubmissionEvidence],
               },
               updatedAt: terminalAt,
             }
@@ -1127,7 +1259,7 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
       }
 
       if (command.kind === 'terminate_assurance_provider_invocation') {
-        requireAction(authority, 'orchestrate')
+        requireAction(authority, 'cancel')
         if (!validProviderCancellationOutcome(command.outcome)) {
           throw new TypeError('Assurance Provider cancellation outcome is invalid')
         }
@@ -1763,6 +1895,48 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
               },
             )
           }
+          const hasLiveRoleRun = current.roleRuns.some(run => (
+            run.attempt === current.attempt && (run.state === 'starting' || run.state === 'running')
+          ))
+          if (hasLiveRoleRun) {
+            throw new MissionError(
+              'illegal_transition',
+              `Mission '${current.missionId}' cannot decide its Gate while a Role Run is still active`,
+              {
+                missionId: current.missionId,
+                status: current.status,
+                currentRevision: current.revision,
+              },
+            )
+          }
+          const verificationCategories = new Set(command.input.verifications.map(item => item.category))
+          if (
+            verificationCategories.size !== REQUIRED_GATE_VERIFICATION_CATEGORIES.length
+            || command.input.verifications.length !== REQUIRED_GATE_VERIFICATION_CATEGORIES.length
+            || !REQUIRED_GATE_VERIFICATION_CATEGORIES.every(category => verificationCategories.has(category))
+          ) {
+            throw new MissionError(
+              'invalid_evidence',
+              `Mission '${current.missionId}' Gate input must include all four verification categories exactly once`,
+              {
+                missionId: current.missionId,
+                status: current.status,
+                currentRevision: current.revision,
+              },
+            )
+          }
+          const activeInvocations = activeAssuranceProviderInvocations(current)
+          const assessedInvocationIds = new Set((current.assuranceAssessments ?? [])
+            .filter(assessment => assessment.attempt === current.attempt)
+            .map(assessment => assessment.invocationId))
+          const hasUnevaluatedInvocation = activeInvocations.some(invocation => (
+            invocation.state === 'prepared'
+            || invocation.state === 'begun'
+            || !assessedInvocationIds.has(invocation.invocationId)
+          ))
+          const selectedCount = current.assuranceProviderSelections
+            ?.find(selection => selection.attempt === current.attempt)
+            ?.providers.length ?? 0
           const persistedAssurance = latestAssuranceResults(current)
           const gateAssurance = new Map(command.input.assuranceResults.map(item => [item.requirementId, item]))
           const exactAssuranceResults = gateAssurance.size === command.input.assuranceResults.length
@@ -1770,7 +1944,11 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
             && persistedAssurance.every(item => (
               gateAssurance.get(item.requirementId)?.outcome === item.outcome
             ))
-          if (!exactAssuranceResults || (hasSelectedAssuranceProviders(current) && persistedAssurance.length === 0)) {
+          if (
+            !exactAssuranceResults
+            || hasUnevaluatedInvocation
+            || (hasSelectedAssuranceProviders(current) && persistedAssurance.length < selectedCount)
+          ) {
             throw new MissionError(
               'invalid_evidence',
               `Mission '${current.missionId}' Gate input does not match its Kernel-owned Assurance Results`,
@@ -1781,8 +1959,43 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
               },
             )
           }
+          const requiredEvidenceMap = new Map(command.input.requiredEvidence.map(item => [item.kind, item]))
+          const expectedEvidenceKinds = [
+            ...REQUIRED_GATE_EVIDENCE_KINDS,
+            ...protocolVersionOf(current) === 2 ? ['design-closure'] : [],
+          ]
+          if (
+            requiredEvidenceMap.size !== command.input.requiredEvidence.length
+            || !expectedEvidenceKinds.every(kind => requiredEvidenceMap.has(kind))
+          ) {
+            throw new MissionError(
+              'invalid_evidence',
+              `Mission '${current.missionId}' Gate input omitted required Evidence kinds`,
+              {
+                missionId: current.missionId,
+                status: current.status,
+                currentRevision: current.revision,
+              },
+            )
+          }
+          const attemptIndexedKinds = new Set(current.evidence.records
+            .filter(record => record.attempt === current.attempt)
+            .map(record => record.kind))
+          for (const item of command.input.requiredEvidence) {
+            if (item.state === 'valid' && !attemptIndexedKinds.has(item.kind)) {
+              throw new MissionError(
+                'invalid_evidence',
+                `Mission '${current.missionId}' Gate input claims '${item.kind}' is valid without indexed Attempt Evidence`,
+                {
+                  missionId: current.missionId,
+                  status: current.status,
+                  currentRevision: current.revision,
+                },
+              )
+            }
+          }
           if (protocolVersionOf(current) === 2) {
-            const closure = command.input.requiredEvidence.find(item => item.kind === 'design-closure')
+            const closure = requiredEvidenceMap.get('design-closure')
             const closed = current.designLedger !== undefined && designClosed(current.designLedger)
             if (closure === undefined || (closure.state === 'valid' && !closed)) {
               throw new MissionError(
@@ -1847,12 +2060,12 @@ export function createControlPlaneKernel(options: ControlPlaneKernelOptions): Co
               },
             )
           }
-          requireIndexableEvidence(current, command.record)
+          const detachedRecord = requireIndexableEvidence(current, command.record)
           const indexedAt = options.now()
           return {
             ...current,
             revision: current.revision + 1,
-            evidence: { records: [...current.evidence.records, command.record] },
+            evidence: { records: [...current.evidence.records, detachedRecord] },
             updatedAt: indexedAt,
           }
         })

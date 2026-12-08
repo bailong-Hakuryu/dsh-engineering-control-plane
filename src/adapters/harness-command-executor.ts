@@ -34,7 +34,38 @@ export interface HarnessCommandExecutorOptions {
 }
 
 const ENVIRONMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u
-const COUNTED_GIT_CONFIG_ENVIRONMENT = /^GIT_CONFIG_(?:COUNT|KEY_[0-9]+|VALUE_[0-9]+)$/iu
+const AMBIENT_SCRUBBED_EXACT = new Set([
+  'NODE_OPTIONS',
+  'NODE_PATH',
+  'NODE_EXTRA_CA_CERTS',
+  'NODE_TLS_REJECT_UNAUTHORIZED',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'LD_AUDIT',
+  'PYTHONPATH',
+  'PYTHONSTARTUP',
+  'PYTHONHOME',
+  'PERL5OPT',
+  'PERL5LIB',
+  'RUBYOPT',
+  'RUBYLIB',
+  'BASH_ENV',
+  'ENV',
+  'SHELLOPTS',
+  'BASHOPTS',
+  'JAVA_TOOL_OPTIONS',
+  '_JAVA_OPTIONS',
+  'JDK_JAVA_OPTIONS',
+  'SSH_ASKPASS',
+  'DATABASE_URL',
+  'REDIS_URL',
+  'MONGODB_URI',
+  'NPM_TOKEN',
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'GITHUB_PAT',
+])
+const AMBIENT_SCRUBBED_PATTERN = /^(?:GIT_|DYLD_|BASH_FUNC_|AWS_|ANTHROPIC_|OPENAI_|DEEPSEEK_|PYPI_)|(?:_PAT$|_SECRET|_TOKEN|_KEY|_PASSWORD|_PASSWD|_CREDENTIAL|_AUTH)/iu
 const WINDOWS_COMMAND_SHIM_EXTENSION = /^\.(?:bat|cmd)$/iu
 const WINDOWS_COMMAND_META = /[\r\n"&|<>()^%!]/u
 
@@ -75,12 +106,14 @@ export class HarnessCommandExecutor {
     }
     const environmentNames = [...new Set(spec.environmentNames ?? [])]
     const env: NodeJS.ProcessEnv = {}
-    // Harness scrubs credential-shaped names such as GIT_CONFIG_KEY_0. A
-    // surviving COUNT/VALUE without its KEY makes every child Git invocation
-    // fail, so remove the whole ambient counted-config group atomically. Host
-    // policy can still restore an explicitly named complete group below.
+    // Tombstone ambient Git overrides, runtime-injection hooks, and expanded
+    // credential patterns so child processes never inherit untrusted host state
+    // unless explicitly referenced in environmentNames.
     for (const name of Object.keys(process.env)) {
-      if (COUNTED_GIT_CONFIG_ENVIRONMENT.test(name)) env[name] = undefined
+      const upper = name.toUpperCase()
+      if (AMBIENT_SCRUBBED_EXACT.has(upper) || AMBIENT_SCRUBBED_PATTERN.test(name)) {
+        env[name] = undefined
+      }
     }
     for (const name of environmentNames) {
       if (!ENVIRONMENT_NAME.test(name)) throw new TypeError(`Invalid environment reference '${name}'`)
@@ -134,7 +167,14 @@ export class HarnessCommandExecutor {
         env,
       })
       const outcome = await handle.done
-      await handle.waitForExit()
+      clearTimeout(timer)
+      const treeExited = await handle.waitForExit(
+        AbortSignal.any([spec.signal, AbortSignal.timeout(this.terminationGraceMs)]),
+      )
+      if (!treeExited) {
+        if (typeof handle.terminate === 'function') handle.terminate()
+        await handle.waitForExit(AbortSignal.timeout(this.terminationGraceMs))
+      }
       const stdout = handle.collected.stdout?.readFrom(0)
       const stderr = handle.collected.stderr?.readFrom(0)
       return {

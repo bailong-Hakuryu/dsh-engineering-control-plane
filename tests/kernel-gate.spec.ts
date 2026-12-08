@@ -5,6 +5,7 @@ import {
   type EffectivePolicy,
   type GateInput,
   type MissionAuthority,
+  type MissionId,
   type MissionPhase,
   type RepositoryIdentity,
 } from '../src/kernel/index.ts'
@@ -30,14 +31,18 @@ const policy: EffectivePolicy = {
   verificationProfile: 'fixture',
 }
 
+const REQUIRED_EVIDENCE_KINDS = [
+  'context',
+  'plan',
+  'implementation',
+  'verification',
+  'test-report',
+  'review-report',
+  'final-report',
+] as const
+
 const passingInput: GateInput = {
-  requiredEvidence: [
-    'context',
-    'plan',
-    'implementation',
-    'test-report',
-    'review-report',
-  ].map(kind => ({ kind, state: 'valid' as const })),
+  requiredEvidence: REQUIRED_EVIDENCE_KINDS.map(kind => ({ kind, state: 'valid' as const })),
   verifications: ['functional', 'negative', 'regression', 'security'].map(category => ({
     category: category as 'functional' | 'negative' | 'regression' | 'security',
     outcome: 'passed' as const,
@@ -46,6 +51,36 @@ const passingInput: GateInput = {
   reviewerFindings: [],
   implementationSecretCount: 0,
   workspacePolicyViolations: [],
+}
+
+async function indexRequiredEvidence(
+  kernel: ReturnType<typeof createControlPlaneKernel>,
+  missionId: MissionId,
+  revision: number,
+  kinds: readonly string[] = REQUIRED_EVIDENCE_KINDS,
+): Promise<number> {
+  let current = revision
+  for (const [index, kind] of kinds.entries()) {
+    const recordId = `evidence-${kind}-${index + 1}`
+    current = (await kernel.dispatch({
+      kind: 'record_evidence',
+      missionId,
+      expectedRevision: current,
+      record: {
+        recordId,
+        missionId,
+        attempt: 1,
+        kind,
+        schemaVersion: 1,
+        digest: `sha256:${String(index + 1).padStart(64, '0')}`,
+        byteLength: 128,
+        relativePath: `${missionId}/attempt-0001/records/${recordId}.json`,
+        redacted: false,
+        createdAt: '2026-08-22T15:00:00.000Z',
+      },
+    }, authority)).revision
+  }
+  return current
 }
 
 const phases: readonly MissionPhase[] = [
@@ -80,6 +115,8 @@ describe('ControlPlaneKernel Quality Gate', () => {
       revision = receipt.revision
     }
 
+    revision = await indexRequiredEvidence(kernel, started.missionId, revision)
+
     const decision = await kernel.dispatch({
       kind: 'decide_gate',
       missionId: started.missionId,
@@ -87,7 +124,7 @@ describe('ControlPlaneKernel Quality Gate', () => {
       input: passingInput,
     }, authority)
 
-    expect(decision).toMatchObject({ revision: 7, status: 'APPROVED', attempt: 1 })
+    expect(decision).toMatchObject({ revision: revision + 1, status: 'APPROVED', attempt: 1 })
     await expect(kernel.snapshot(started.missionId, authority)).resolves.toMatchObject({
       gate: { kind: 'approved', reasons: [] },
     })
@@ -114,6 +151,8 @@ describe('ControlPlaneKernel Quality Gate', () => {
         to: phase,
       }, authority)).revision
     }
+
+    revision = await indexRequiredEvidence(kernel, started.missionId, revision)
 
     const decision = await kernel.dispatch({
       kind: 'decide_gate',
@@ -152,6 +191,8 @@ describe('ControlPlaneKernel Quality Gate', () => {
       }, authority)).revision
     }
 
+    revision = await indexRequiredEvidence(kernel, started.missionId, revision)
+
     const decision = await kernel.dispatch({
       kind: 'decide_gate',
       missionId: started.missionId,
@@ -164,7 +205,7 @@ describe('ControlPlaneKernel Quality Gate', () => {
       },
     }, authority)
 
-    expect(decision).toMatchObject({ revision: 7, status: 'REWORK_REQUIRED' })
+    expect(decision).toMatchObject({ revision: revision + 1, status: 'REWORK_REQUIRED' })
     await expect(kernel.snapshot(started.missionId, authority)).resolves.toMatchObject({
       gate: {
         kind: 'rework_required',
@@ -195,6 +236,8 @@ describe('ControlPlaneKernel Quality Gate', () => {
       }, authority)).revision
     }
 
+    revision = await indexRequiredEvidence(kernel, started.missionId, revision)
+
     const decision = await kernel.dispatch({
       kind: 'decide_gate',
       missionId: started.missionId,
@@ -207,7 +250,7 @@ describe('ControlPlaneKernel Quality Gate', () => {
       },
     }, authority)
 
-    expect(decision).toMatchObject({ revision: 7, status: 'BLOCKED' })
+    expect(decision).toMatchObject({ revision: revision + 1, status: 'BLOCKED' })
     await expect(kernel.snapshot(started.missionId, authority)).resolves.toMatchObject({
       gate: {
         kind: 'blocked',
@@ -241,6 +284,13 @@ describe('ControlPlaneKernel Quality Gate', () => {
         to: phase,
       }, authority)).revision
     }
+
+    revision = await indexRequiredEvidence(
+      kernel,
+      started.missionId,
+      revision,
+      REQUIRED_EVIDENCE_KINDS.filter(kind => kind !== 'context' && kind !== 'plan'),
+    )
 
     await kernel.dispatch({
       kind: 'decide_gate',
@@ -291,6 +341,8 @@ describe('ControlPlaneKernel Quality Gate', () => {
         to: phase,
       }, authority)).revision
     }
+
+    revision = await indexRequiredEvidence(kernel, started.missionId, revision)
 
     await kernel.dispatch({
       kind: 'decide_gate',

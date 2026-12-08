@@ -38,7 +38,12 @@ interface HumanMessage {
  */
 export interface DecisionSession {
   readonly id: string
-  readonly header: { readonly origin?: string }
+  readonly header: {
+    readonly origin?: string
+    readonly delegationDepth?: number
+    readonly seedLength?: number
+    readonly inheritedEventCount?: number
+  }
   readonly events?: readonly SessionEventLike[]
   readonly snapshotEvents?: () => readonly SessionEventLike[]
 }
@@ -50,7 +55,7 @@ export interface DeriveDecisionAuthorityInput {
 }
 
 const ACCEPT_ALL = /^(?:全部接受|接受全部|accept\s+all)[\s。.!！]*$/iu
-const MAPPING = /^(?:\s*D\d+\s*[=＝:：]\s*[A-F]\s*[,，;；、]?)+\s*$/iu
+const MAPPING = /^\s*D\d+\s*[=＝:：]\s*[A-F](?:(?:\s+[,，;；、]?\s*|\s*[,，;；、]\s*)D\d+\s*[=＝:：]\s*[A-F])*\s*[,，;；、]?\s*$/iu
 const PAIR = /(D\d+)\s*[=＝:：]\s*([A-F])/giu
 
 function deny(snapshot: MissionSnapshot, message: string): MissionError {
@@ -159,17 +164,27 @@ function canonicalMessage(value: unknown): string {
  * and claim with `agent/inbox/spliced`. Its insertion time is the input's
  * arrival time; `user/message.time` is only the later model-surface append.
  */
+function replayStartIndex(header: DecisionSession['header'], eventCount: number): number {
+  const candidate = header.seedLength ?? header.inheritedEventCount
+  if (typeof candidate !== 'number' || !Number.isSafeInteger(candidate) || candidate <= 0) return 0
+  return Math.min(candidate, eventCount)
+}
+
 function claimedArrival(
   events: readonly SessionEventLike[],
   latest: HumanMessage,
   snapshot: MissionSnapshot,
+  startIndex: number,
 ): number {
+  if (latest.eventIndex < startIndex) {
+    throw deny(snapshot, 'Decision Message must originate after seeded session history')
+  }
   const queues: Record<'next-turn' | 'next-step', PendingMessage[]> = { 'next-turn': [], 'next-step': [] }
   const claimed = new Map<string, ClaimedMessage>()
   const arrivals = new Map<string, InboxMessageHistory>()
   const surfaced = new Set<string>()
   let turnOpen = false
-  for (let index = 0; index <= latest.eventIndex; index += 1) {
+  for (let index = startIndex; index <= latest.eventIndex; index += 1) {
     const event = events[index]!
     if (event.type === 'turn/start' || event.type === 'turn/end') {
       turnOpen = event.type === 'turn/start'
@@ -242,13 +257,17 @@ function claimedArrival(
   throw deny(snapshot, 'Decision Message has no current Inbox claim')
 }
 
-function messageText(message: Record<string, unknown>): string {
-  const content = Array.isArray(message.content) ? message.content : []
-  return content
-    .map(block => record(block))
-    .filter(block => block?.type === 'text' && typeof block.text === 'string')
-    .map(block => block!.text as string)
-    .join('\n')
+function messageText(message: Record<string, unknown>): string | undefined {
+  if (!Array.isArray(message.content) || message.content.length === 0) return undefined
+  const parts: string[] = []
+  for (const item of message.content) {
+    const block = record(item)
+    if (block === undefined || block.type !== 'text' || typeof block.text !== 'string') {
+      return undefined
+    }
+    parts.push(block.text)
+  }
+  return parts.join('\n')
 }
 
 function sameResolutions(
@@ -270,7 +289,10 @@ function sameResolutions(
  */
 export function deriveDecisionAuthority(input: DeriveDecisionAuthorityInput): DecisionAuthority {
   const { session, snapshot } = input
-  if (session.header.origin === 'subagent') {
+  if (
+    session.header.origin === 'subagent'
+    || (typeof session.header.delegationDepth === 'number' && session.header.delegationDepth > 0)
+  ) {
     throw deny(snapshot, 'Design decisions can be recorded only from the top-level user session')
   }
   const frontier = designFrontier(snapshot)
@@ -284,12 +306,19 @@ export function deriveDecisionAuthority(input: DeriveDecisionAuthorityInput): De
   // A partial resolution changes the Frontier/revision without re-asking its
   // remaining questions. Old queued input must not be rebound to that revision.
   const currentFrontierAt = Math.max(Date.parse(snapshot.updatedAt), ...frontier.map(decision => Date.parse(decision.askedAt)))
-  const arrivedAt = claimedArrival(events, latest, snapshot)
+  const startIndex = replayStartIndex(session.header, events.length)
+  const arrivedAt = claimedArrival(events, latest, snapshot, startIndex)
   if (!Number.isFinite(currentFrontierAt) || arrivedAt <= currentFrontierAt) {
     throw deny(snapshot, 'The latest user message arrived before the current Design Frontier revision')
   }
   const { message } = latest
   const text = messageText(message)
+  if (text === undefined) {
+    throw deny(
+      snapshot,
+      'Decision Message must contain only text content blocks without attachments or non-text payloads',
+    )
+  }
   const parsed = parseDecisionMessage(text, frontier)
   if (parsed === undefined) {
     throw deny(
@@ -306,7 +335,7 @@ export function deriveDecisionAuthority(input: DeriveDecisionAuthorityInput): De
     sessionId,
     turn: turn.turn,
     messageId: message.id as string,
-    messageDigest: `sha256:${createHash('sha256').update(JSON.stringify(message.content ?? [])).digest('hex')}`,
+    messageDigest: `sha256:${createHash('sha256').update(canonicalMessage(message.content ?? [])).digest('hex')}`,
     grammar: parsed.grammar,
     missionRevision: snapshot.revision,
     frontierDigest: frontierDigest(frontier),

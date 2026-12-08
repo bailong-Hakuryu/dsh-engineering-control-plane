@@ -4,6 +4,31 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-08
+
+- **Breaking:** The Mission Store moves to SQLite schema 3 and `MissionStore.update`
+  now returns a `MissionChange` built with `missionChange(snapshot, consumes)`.
+  A Store written for 0.2.2 no longer type-checks, and 0.2.2 cannot open a
+  schema 3 Store.
+- **Breaking:** Drop the deleted `@deepseek-ai/dsh-invariants` peer dependency
+  and bundle patch entry (removed upstream in Harness after `0.2.0-rc.2`). Both
+  Control Plane and Security Assurance now install and boot independently or
+  jointly in any order without mounting the legacy invariant registry.
+- **Harness 0.2.1 / 0.2.2 & Node 24 support:** Add `engines.dsh: ">=0.1.2-alpha.1 <0.3.0-0"`,
+  raise `engines.node` to `^22.19.0 || >=24.9.0` (Node 24+ for Harness `0.2.2+`),
+  admit Harness `0.2.1-rc.1` through `0.2.1-rc.5` and `0.2.2-rc.1` through
+  `0.2.2-rc.5`, support the `0.2.x` `startActivation()` subagent API, and add
+  `prepare` for git-source installs.
+- Bind the default and ERII dogfood Assurance Provider registrations exactly
+  to `dsh-security-assurance@0.1.0-rc.18`.
+- **Fix:** Harden security boundaries across verification, Git, subagents,
+  persistence, evidence, and CI: verify `package.json` against baseline HEAD
+  before running `package_script` verification, restrict verification env
+  allowlists and Windows shim metacharacters, isolate Git subprocess config and
+  symlink/large-file traversal, scope role permission guards per session, block
+  subagents from invoking mutating Control Plane tools, enforce SQLite
+  `busy_timeout`, safe `rollbackIfActive`, `0o600` WAL/SHM permissions, atomic
+  `O_NOFOLLOW` evidence writes, and pin all GitHub Actions to 40-char commit SHAs.
 - **Decision Message consumption (ADR 0098):** a Decision Message can be
   consumed once across the whole Mission Store, not only within one Mission.
   `decide` declares the consumption, and the Store writes it in the same

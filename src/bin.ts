@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { isAbsolute } from 'node:path'
 import { inspectControlPlane } from './doctor.js'
 
 const USAGE = `Usage: dsh-control-plane doctor [--dsh-home <absolute-path>] [--pretty]
@@ -33,8 +34,12 @@ function parseArguments(argv: readonly string[]): {
       continue
     }
     if (argument === '--dsh-home') {
+      if (dshHome !== undefined) usageError('--dsh-home must be specified at most once.')
       const value = argv[index + 1]
-      if (value === undefined || value.startsWith('-')) usageError('--dsh-home requires a path.')
+      if (value === undefined || value.trim().length === 0 || value.startsWith('-')) {
+        usageError('--dsh-home requires an absolute path.')
+      }
+      if (!isAbsolute(value)) usageError('--dsh-home must be an absolute path.')
       dshHome = value
       index += 1
       continue
